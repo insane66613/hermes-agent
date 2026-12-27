@@ -70,7 +70,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, provider_override FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -84,6 +84,19 @@ def check_respawn_guard(
     #    condition is not the card's (its text may still say 403), so it retries
     #    forever, spaced, and reaches neither the breaker nor blocker_auth.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    if rl_cooldown > 0 and row["provider_override"] == "custom:m365-copilot":
+        # Explicit M365 tasks on this board share the native provider route.
+        # A peer throttle delays new/reclaimed workers, without cancelling
+        # in-flight work or changing another provider's policy.
+        peer = conn.execute(
+            "SELECT r.ended_at FROM task_runs r JOIN tasks t ON t.id=r.task_id "
+            "WHERE t.provider_override=? AND r.outcome='rate_limited' "
+            "AND r.ended_at IS NOT NULL ORDER BY r.ended_at DESC, r.id DESC LIMIT 1",
+            (row["provider_override"],),
+        ).fetchone()
+        peer_ended = _kb._to_epoch(peer["ended_at"]) if peer else None
+        if peer_ended is not None and (now - peer_ended) < rl_cooldown:
+            return "rate_limit_cooldown"
     latest_run = conn.execute(
         "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "

@@ -219,6 +219,12 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("rate_limited", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
+    if code == _kb.KANBAN_PROVIDER_REFUSAL_EXIT_CODE:
+        return ("provider_refused", code)
+    if code == _kb.KANBAN_TERMINAL_INTEGRATION_EXIT_CODE:
+        return ("terminal_integration_error", code)
+    if code == _kb.KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE:
+        return ("provider_outcome_unknown", code)
     return ("nonzero_exit", code)
 
 
@@ -1022,6 +1028,8 @@ class _DeadWorker:
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
+        if self.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}:
+            return "blocked"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1090,6 +1098,17 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
+    if kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}:
+        reason = {
+            "provider_refused": "provider refusal; no replay authorized",
+            "terminal_integration_error": "terminal integration error; correct the fault before distinct work",
+            "provider_outcome_unknown": "provider outcome or teardown unknown; reconcile before any further send",
+        }[kind]
+        return _DeadWorker(
+            kind, code, f"pid {pid} stopped: {reason}", kind,
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code,
+             "retryable": False},
+        )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
         # revoked, model gone): every further spawn would hit the same wall, so
@@ -1121,6 +1140,7 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    terminal_stops: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1134,8 +1154,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
-            "FROM tasks "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
+            "provider_override FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
@@ -1161,7 +1181,23 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
-            retry_status = _kb._retry_status_for_run(conn, row["id"])
+            terminal_stop = dead.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}
+            if dead.rate_limited and row["provider_override"] == "custom:m365-copilot":
+                # An explicit M365 worker may make at most two automatic
+                # reentries after its initial throttle. History is durable
+                # across cron ticks/restarts; owner must authorize distinct work.
+                prior_limits = conn.execute(
+                    "SELECT COUNT(*) FROM task_runs WHERE task_id=? AND outcome='rate_limited'",
+                    (row["id"],),
+                ).fetchone()[0]
+                if prior_limits >= 2:
+                    terminal_stop = True
+                    dead.event_kind = "rate_limit_exhausted"
+                    dead.error_text = "M365 rate-limit retry budget exhausted; operator review required"
+                    dead.event_payload["rate_limit_budget_exhausted"] = True
+                    dead.event_payload["rate_limited_attempts"] = prior_limits + 1
+            source_status = _kb._retry_status_for_run(conn, row["id"])
+            retry_status = "blocked" if terminal_stop else source_status
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1189,6 +1225,22 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
+            if terminal_stop:
+                # Stop atomically under the original PID/claim; never charge the
+                # crash breaker or release the refused task to another worker.
+                conn.execute(
+                    "UPDATE tasks SET block_kind='needs_input', block_recurrences=1, "
+                    "last_failure_error=? WHERE id=? AND status='blocked'",
+                    (dead.error_text[:500], row["id"]),
+                )
+                # The blocked event is the durable sticky hold recognized by
+                # recompute_ready, even with a zero crash counter.
+                _kb._append_event(conn, row["id"], "blocked", {
+                    "kind": "needs_input", "reason": dead.error_text,
+                    "disposition": dead.event_kind, "source_status": source_status,
+                }, run_id=run_id)
+                sweep.terminal_stops.append(row["id"])
+                continue
             if dead.rate_limited or dead.protocol_violation:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
@@ -1299,7 +1351,9 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     """
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    auto_blocked = list(sweep.terminal_stops)
+    if sweep.crash_details:
+        auto_blocked.extend(_account_crashes(conn, sweep.crash_details))
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.

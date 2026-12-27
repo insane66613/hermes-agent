@@ -234,6 +234,10 @@ _EXHAUSTED_FIRST_ATTEMPT_LEADS: dict[str, str] = {
 
 # Terminal copy for a non-retryable provider rejection, keyed by classifier reason.
 _NONRETRYABLE_COPY: dict[str, str] = {
+    FailoverReason.provider_outcome_unknown.value: (
+        "{label} did not confirm the turn outcome or teardown. "
+        "Reconcile the original request before sending again; no automatic retry occurred."
+    ),
     FailoverReason.reasoning_configuration.value: (
         "{label} rejected the configured reasoning level for {model}. Choose an available reasoning effort "
         "in the session/model settings or the relevant auxiliary task's reasoning_effort setting."

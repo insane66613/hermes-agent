@@ -314,6 +314,11 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Typed terminal stop outcomes, not generic process crashes.
+KANBAN_PROVIDER_REFUSAL_EXIT_CODE = 79
+KANBAN_TERMINAL_INTEGRATION_EXIT_CODE = 80
+KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE = 81
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""

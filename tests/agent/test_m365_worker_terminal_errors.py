@@ -46,6 +46,21 @@ def test_m365_invalid_tool_arguments_are_terminal(mode):
     assert verdict.retryable is False
     assert verdict.should_fallback is False
 
+@pytest.mark.parametrize("code", [
+    "turn_timeout", "upstream_teardown_unconfirmed", "turn_unsettled",
+    "credential_context_changed", "upstream_error", "thread_outcome_unknown",
+])
+def test_m365_uncertain_turn_never_retries_or_requeues(code):
+    from hermes_cli.turn_exit import turn_exit_code
+    verdict = classify_api_error(error(code, "Native outcome requires reconciliation", "sse_wrapped"),
+                                 provider=PROVIDER, model=MODEL, base_url=URL)
+    assert verdict.reason.value == "provider_outcome_unknown"
+    assert verdict.retryable is False
+    assert verdict.should_fallback is False
+    assert turn_exit_code({"failed": True, "failure_reason": verdict.reason.value,
+                           "failure_retryable": False}, kanban_worker=True) == 81
+
+
 def test_other_custom_provider_disengaged_code_not_reinterpreted():
     verdict = classify_api_error(error("disengaged", REFUSAL, "sse_wrapped"),
                                  provider="custom:other", model="other", base_url="https://example.invalid/v1")

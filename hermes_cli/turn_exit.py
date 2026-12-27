@@ -33,6 +33,16 @@ def turn_exit_code(
         return 0
     if kanban_worker:
         reason = result.get("failure_reason")
+        if result.get("failure_retryable") is False:
+            if reason in ("content_policy_blocked", "data_policy_denied"):
+                from hermes_cli.kanban_db import KANBAN_PROVIDER_REFUSAL_EXIT_CODE
+                return KANBAN_PROVIDER_REFUSAL_EXIT_CODE
+            if reason == "format_error":
+                from hermes_cli.kanban_db import KANBAN_TERMINAL_INTEGRATION_EXIT_CODE
+                return KANBAN_TERMINAL_INTEGRATION_EXIT_CODE
+            if reason == "provider_outcome_unknown":
+                from hermes_cli.kanban_db import KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE
+                return KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
