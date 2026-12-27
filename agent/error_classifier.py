@@ -1047,6 +1047,17 @@ def _gemini_prompt_block_marker(exc: Any) -> Optional[bool]:
 def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
     """Highest-priority provider-specific shapes that a status code would misroute."""
     msg, status = c.msg, c.status_code
+    # M365 Server reports native Copilot Disengaged as 422 or as an in-band SSE
+    # error after HTTP 200. The SDK can omit status/body on that streaming path.
+    # Do not resend, rotate credentials, compress, or route around this outcome.
+    if c.provider_slug == "custom:m365-copilot":
+        if c.code in ("disengaged", "disengaged_unconfirmed") or (
+            "m365 copilot chose not to answer this request" in msg
+            or "microsoft copilot disengaged from the turn; upstream teardown is unconfirmed" in msg
+        ):
+            return _v(_R.content_policy_blocked, retryable=False, should_fallback=False)
+        if c.code == "invalid_tool_arguments" or "arguments.urls: too many items" in msg:
+            return _v(_R.format_error, retryable=False, should_fallback=False)
     # Deterministic for this context: another provider would receive the same connector result.
     if c.code == "data_policy_denied":
         return _v(_R.data_policy_denied, retryable=False, should_fallback=False)
