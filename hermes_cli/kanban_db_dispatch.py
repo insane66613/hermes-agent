@@ -1155,7 +1155,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     with _kb.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
-            "provider_override FROM tasks "
+            "current_run_id FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
@@ -1180,14 +1180,17 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
-            apply_attempt_note(conn, row["id"], pid, dead)
             terminal_stop = dead.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}
-            if dead.rate_limited and row["provider_override"] == "custom:m365-copilot":
+            claimed_m365 = dead.rate_limited and conn.execute(
+                "SELECT 1 FROM task_runs r WHERE r.id=? AND r.task_id=? AND " + _kb._CLAIMED_M365,
+                (row["current_run_id"], row["id"]),
+            ).fetchone()
+            if claimed_m365:
                 # An explicit M365 worker may make at most two automatic
                 # reentries after its initial throttle. History is durable
                 # across cron ticks/restarts; owner must authorize distinct work.
                 prior_limits = conn.execute(
-                    "SELECT COUNT(*) FROM task_runs WHERE task_id=? AND outcome='rate_limited'",
+                    "SELECT COUNT(*) FROM task_runs r WHERE r.task_id=? AND r.outcome='rate_limited' AND " + _kb._CLAIMED_M365,
                     (row["id"],),
                 ).fetchone()[0]
                 if prior_limits >= 2:
@@ -1208,6 +1211,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             )
             if cur.rowcount != 1:
                 continue
+            apply_attempt_note(conn, row["id"], pid, dead)
             run_id = _kb._end_run(
                 conn, row["id"],
                 outcome=dead.run_outcome, status=dead.run_outcome,

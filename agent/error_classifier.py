@@ -59,6 +59,7 @@ class FailoverReason(enum.Enum):
     provider_policy_blocked = "provider_policy_blocked"  # Aggregator account data/privacy policy excluded the only endpoint
     data_policy_denied = "data_policy_denied"  # Context holds a connector result needing a no-training model; none serves it
     content_policy_blocked = "content_policy_blocked"  # Provider safety filter rejected this prompt — deterministic per-request, don't retry unchanged
+    terminal_m365_integration = "terminal_m365_integration"  # M365-specific malformed tool request, requires correction
     provider_outcome_unknown = "provider_outcome_unknown"  # A submitted provider turn may still be live; hold for reconciliation
     guardrail_blocked = "guardrail_blocked"  # Provider-side prompt-injection guardrail (OpenRouter Guardrails) rejected the request payload — account setting, not the key
     model_entitlement = "model_entitlement"  # This account cannot use the requested model — rotate credential (model-scoped), else fall back
@@ -1058,7 +1059,7 @@ def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
         ):
             return _v(_R.content_policy_blocked, retryable=False, should_fallback=False)
         if c.code == "invalid_tool_arguments" or "arguments.urls: too many items" in msg:
-            return _v(_R.format_error, retryable=False, should_fallback=False)
+            return _v(_R.terminal_m365_integration, retryable=False, should_fallback=False)
         if c.code in {
             "turn_timeout", "upstream_teardown_unconfirmed", "turn_unsettled",
             "credential_context_changed", "upstream_error", "upstream_http_error",

@@ -63,7 +63,7 @@ _NON_RETRYABLE_REASONS = {
     "auth", "auth_permanent", "billing", "billing_unverified", "content_policy_blocked",
     "provider_policy_blocked", "data_policy_denied", "model_not_found", "format_error", "ssl_cert_verification",
     "context_overflow", "interpreter_shutdown", "upstream_blocked", "region_blocked",
-    "guardrail_blocked", "reasoning_configuration", "malformed_tool_call", "provider_outcome_unknown",
+    "guardrail_blocked", "reasoning_configuration", "malformed_tool_call", "provider_outcome_unknown", "terminal_m365_integration",
 }
 
 # Providers whose base_url is user-supplied rather than a known vendor.

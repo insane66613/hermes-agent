@@ -234,6 +234,9 @@ _EXHAUSTED_FIRST_ATTEMPT_LEADS: dict[str, str] = {
 
 # Terminal copy for a non-retryable provider rejection, keyed by classifier reason.
 _NONRETRYABLE_COPY: dict[str, str] = {
+    FailoverReason.terminal_m365_integration.value: (
+        "{label} rejected the tool request. Correct the integration error before starting distinct work; no automatic retry occurred."
+    ),
     FailoverReason.provider_outcome_unknown.value: (
         "{label} did not confirm the turn outcome or teardown. "
         "Reconcile the original request before sending again; no automatic retry occurred."

@@ -37,7 +37,7 @@ def turn_exit_code(
             if reason in ("content_policy_blocked", "data_policy_denied"):
                 from hermes_cli.kanban_db import KANBAN_PROVIDER_REFUSAL_EXIT_CODE
                 return KANBAN_PROVIDER_REFUSAL_EXIT_CODE
-            if reason == "format_error":
+            if reason == "terminal_m365_integration":
                 from hermes_cli.kanban_db import KANBAN_TERMINAL_INTEGRATION_EXIT_CODE
                 return KANBAN_TERMINAL_INTEGRATION_EXIT_CODE
             if reason == "provider_outcome_unknown":

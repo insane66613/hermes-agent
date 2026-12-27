@@ -89,10 +89,9 @@ def check_respawn_guard(
         # A peer throttle delays new/reclaimed workers, without cancelling
         # in-flight work or changing another provider's policy.
         peer = conn.execute(
-            "SELECT r.ended_at FROM task_runs r JOIN tasks t ON t.id=r.task_id "
-            "WHERE t.provider_override=? AND r.outcome='rate_limited' "
-            "AND r.ended_at IS NOT NULL ORDER BY r.ended_at DESC, r.id DESC LIMIT 1",
-            (row["provider_override"],),
+            "SELECT r.ended_at FROM task_runs r WHERE r.outcome='rate_limited' "
+            "AND r.ended_at IS NOT NULL AND " + _kb._CLAIMED_M365 +
+            " ORDER BY r.ended_at DESC, r.id DESC LIMIT 1",
         ).fetchone()
         peer_ended = _kb._to_epoch(peer["ended_at"]) if peer else None
         if peer_ended is not None and (now - peer_ended) < rl_cooldown:

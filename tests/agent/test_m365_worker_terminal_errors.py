@@ -42,7 +42,7 @@ def test_m365_declined_turn_never_retries_or_falls_back(code, message, mode, mon
 def test_m365_invalid_tool_arguments_are_terminal(mode):
     verdict = classify_api_error(error("invalid_tool_arguments", "arguments.urls: too many items", mode),
                                  provider=PROVIDER, model=MODEL, base_url=URL)
-    assert verdict.reason == FailoverReason.format_error
+    assert verdict.reason == FailoverReason.terminal_m365_integration
     assert verdict.retryable is False
     assert verdict.should_fallback is False
 
@@ -59,6 +59,12 @@ def test_m365_uncertain_turn_never_retries_or_requeues(code):
     assert verdict.should_fallback is False
     assert turn_exit_code({"failed": True, "failure_reason": verdict.reason.value,
                            "failure_retryable": False}, kanban_worker=True) == 81
+
+
+def test_generic_nonretryable_format_keeps_parent_exit_contract():
+    from hermes_cli.turn_exit import turn_exit_code
+    assert turn_exit_code({"failed": True, "failure_reason": "format_error",
+                           "failure_retryable": False}, kanban_worker=True) == 1
 
 
 def test_other_custom_provider_disengaged_code_not_reinterpreted():

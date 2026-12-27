@@ -1861,6 +1861,16 @@ def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     return row["status"] if row else None
 
 
+# Route provenance belongs to the original claim, not the task's mutable override.
+# Unknown legacy runs deliberately do not enter the M365 retry budget.
+_CLAIMED_M365 = (
+    "EXISTS (SELECT 1 FROM task_events e WHERE e.run_id=r.id "
+    "AND e.task_id=r.task_id AND e.kind='claimed' "
+    "AND json_extract(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, "
+    "'$.provider_override')='custom:m365-copilot')"
+)
+
+
 def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     row = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return int(row["current_run_id"]) if row and row["current_run_id"] else None
@@ -2097,7 +2107,7 @@ def _claim_and_open_run(
     if cur.rowcount != 1:
         return None
     trow = conn.execute(
-        "SELECT assignee, max_runtime_seconds, current_step_key "
+        "SELECT assignee, max_runtime_seconds, current_step_key, provider_override "
         "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     run_cur = conn.execute(
@@ -2117,7 +2127,8 @@ def _claim_and_open_run(
     conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (run_id, task_id))
     _append_event(
         conn, task_id, "claimed",
-        {"lock": lock, "expires": expires, "run_id": run_id, **(event_extra or {})}, run_id=run_id,
+        {"lock": lock, "expires": expires, "run_id": run_id, **(event_extra or {}),
+         "provider_override": trow["provider_override"] if trow else None}, run_id=run_id,
     )
     return run_id
 

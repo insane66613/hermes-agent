@@ -413,7 +413,7 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
 
 @pytest.mark.parametrize("reason,code,event", [
     ("content_policy_blocked", 79, "provider_refused"),
-    ("format_error", 80, "terminal_integration_error"),
+    ("terminal_m365_integration", 80, "terminal_integration_error"),
     ("provider_outcome_unknown", 81, "provider_outcome_unknown"),
 ])
 def test_terminal_turn_disposition_blocks_without_crash_budget(kanban_home, monkeypatch, reason, code, event):
@@ -482,11 +482,41 @@ def test_m365_shared_cooldown_defers_other_task(kanban_home, monkeypatch):
                   "provider_override": "custom:m365-copilot"}
         first = kb.create_task(conn, title="limited one", **kwargs)
         second = kb.create_task(conn, title="limited two", **kwargs)
-        conn.execute("INSERT INTO task_runs (task_id,profile,status,outcome,started_at,ended_at) "
-                     "VALUES (?, 'a', 'rate_limited', 'rate_limited', ?, ?)",
-                     (first, int(time.time()) - 5, int(time.time())))
+        assert kb.claim_task(conn, first) is not None
+        kb._end_run(conn, first, outcome="rate_limited")
         conn.commit()
+        # A subsequent override cannot erase the actual originating route.
+        kb.set_model_override(conn, first, "other-model", "custom:other")
         assert kbd.check_respawn_guard(conn, second) == "rate_limit_cooldown"
+
+
+def test_m365_budget_excludes_previous_other_route(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="switched", assignee="a",
+                             model_override="other-model", provider_override="custom:other")
+        peer = kb.create_task(conn, title="peer", assignee="a",
+                              model_override="m365-copilot-gpt62-sol-reasoning",
+                              provider_override="custom:m365-copilot")
+        for i in range(3):
+            if i == 2:
+                kb.set_model_override(conn, tid, "m365-copilot-gpt62-sol-reasoning", "custom:m365-copilot")
+                assert kbd.check_respawn_guard(conn, peer) is None
+            assert kb.claim_task(conn, tid, claimer=f"{host}:w{i}") is not None
+            # Even a mid-run edit applies to the next claim, not this receipt.
+            if i == 2:
+                kb.set_model_override(conn, tid, "other-model", "custom:other")
+            pid = 71200 + i
+            conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+            conn.commit()
+            _kbd._record_worker_exit(pid, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+            _kbd.detect_crashed_workers(conn)
+            assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, peer) == "rate_limit_cooldown"
 
 
 def test_respawn_guard_defers_rate_limited_within_cooldown(
