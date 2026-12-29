@@ -37,10 +37,11 @@ def is_m365_client_relay_endpoint(model, base, *, allow_chat_endpoint=False):
         u = urlsplit(base)
         paths = {"/v1", "/openai/v1"}
         if allow_chat_endpoint:
-            paths |= {"/v1/chat/completions", "/openai/v1/chat/completions"}
+            paths |= {"/v1/", "/openai/v1/", "/v1/chat/completions", "/openai/v1/chat/completions"}
+        path = u.path if allow_chat_endpoint else u.path.rstrip("/")
         return bool(u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost")
                     and u.port and u.username is None and u.password is None and not u.query and not u.fragment
-                    and u.path.rstrip("/") in paths)
+                    and path in paths)
     except ValueError:
         return False
 

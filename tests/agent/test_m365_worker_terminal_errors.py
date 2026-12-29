@@ -104,3 +104,9 @@ def test_m365_client_plan_error_not_reinterpreted_for_remote_similarly_named_mod
     verdict = classify_api_error(error("invalid_client_plan", "Planner output invalid", "http422"),
                                  provider="custom:other", model=MODEL, base_url="https://example.invalid/v1")
     assert verdict.reason != FailoverReason.terminal_m365_integration
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8080/v1/chat/completions//", "http://127.0.0.1:8080/v1//"])
+def test_m365_client_plan_error_rejects_nonexact_local_path(url):
+    verdict = classify_api_error(error("invalid_client_plan", "Planner output invalid", "http422"),
+                                 provider="custom:local", model=MODEL, base_url=url)
+    assert verdict.reason != FailoverReason.terminal_m365_integration
