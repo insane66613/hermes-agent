@@ -28,21 +28,27 @@ M365_RELAY_LABEL = "M365 relay protocol"
 M365_RELAY_VERSION = "client-v1"
 
 
-def uses_m365_client_relay(agent):
-    """Identify the local M365 Chat Completions relay; changes guidance only."""
-    model = getattr(agent, "model", "")
-    base = getattr(agent, "base_url", "")
+def is_m365_client_relay_endpoint(model, base, *, allow_chat_endpoint=False):
+    """Match a local M365 route without granting tool authorization."""
     if (not isinstance(model, str) or not isinstance(base, str)
-            or getattr(agent, "api_mode", None) != "chat_completions"
             or not model.removeprefix("WEB:").casefold().startswith("m365-copilot-")):
         return False
     try:
         u = urlsplit(base)
+        paths = {"/v1", "/openai/v1"}
+        if allow_chat_endpoint:
+            paths |= {"/v1/chat/completions", "/openai/v1/chat/completions"}
         return bool(u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost")
                     and u.port and u.username is None and u.password is None and not u.query and not u.fragment
-                    and u.path.rstrip("/") in ("/v1", "/openai/v1"))
+                    and u.path.rstrip("/") in paths)
     except ValueError:
         return False
+
+
+def uses_m365_client_relay(agent):
+    """Identify the local M365 Chat Completions relay; changes guidance only."""
+    return (getattr(agent, "api_mode", None) == "chat_completions"
+            and is_m365_client_relay_endpoint(getattr(agent, "model", ""), getattr(agent, "base_url", "")))
 
 def m365_relay_version(agent) -> str:
     """Version stamped only in the runtime-owned identity trailer."""

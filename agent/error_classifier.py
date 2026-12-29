@@ -1052,16 +1052,25 @@ def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
     # M365 Server reports native Copilot Disengaged as 422 or as an in-band SSE
     # error after HTTP 200. The SDK can omit status/body on that streaming path.
     # Do not resend, rotate credentials, compress, or route around this outcome.
-    if c.provider_slug == "custom:m365-copilot":
+    from agent.m365_direct_discovery import is_m365_client_relay_endpoint
+    if c.provider_slug == "custom:m365-copilot" or (
+        (c.provider_slug == "custom" or c.provider_slug.startswith("custom:"))
+        and is_m365_client_relay_endpoint(c.model, c.base_url, allow_chat_endpoint=True)
+    ):
         if c.code in ("disengaged", "disengaged_unconfirmed") or (
             "m365 copilot chose not to answer this request" in msg
             or "microsoft copilot disengaged from the turn; upstream teardown is unconfirmed" in msg
         ):
             return _v(_R.content_policy_blocked, retryable=False, should_fallback=False)
-        if c.code == "invalid_tool_arguments" or "arguments.urls: too many items" in msg:
+        if c.code in {"invalid_tool_arguments", "invalid_client_plan", "invalid_planner_catalog",
+                      "invalid_client_planner", "required_tool_missing", "m365_tool_budget_exhausted"} or (
+            "arguments.urls: too many items" in msg
+            or "planner output was not a valid authorized action or answer; no action released" in msg
+            or "planner response exceeded the bounded reply size; no action released" in msg
+        ):
             return _v(_R.terminal_m365_integration, retryable=False, should_fallback=False)
         if c.code in {
-            "turn_timeout", "upstream_teardown_unconfirmed", "turn_unsettled",
+            "turn_timeout", "upstream_teardown_unconfirmed", "turn_unsettled", "tool_call_unconfirmed",
             "credential_context_changed", "upstream_error", "upstream_http_error",
             "thread_outcome_unknown",
         }:

@@ -84,3 +84,23 @@ def test_web_extract_explicit_url_batch_contract():
     assert schema["maxItems"] == 5
     assert "at most 5" in schema["description"].lower()
     assert "batch" in WEB_EXTRACT_SCHEMA["description"].lower()
+
+@pytest.mark.parametrize("mode", ["sse_wrapped", "sse_bare", "sse_message_only", "http422"])
+@pytest.mark.parametrize("provider", [PROVIDER, "custom:m365-planner", "custom"])
+def test_m365_client_plan_error_never_retries_or_falls_back(mode, provider, monkeypatch):
+    verdict = classify_api_error(error("invalid_client_plan", "Planner output was not a valid authorized action or answer; no action released.", mode),
+                                 provider=provider, model=MODEL, base_url=URL)
+    assert verdict.reason == FailoverReason.terminal_m365_integration
+    assert verdict.retryable is False
+    assert verdict.should_fallback is False
+    assert verdict.should_rotate_credential is False
+    monkeypatch.setenv("HERMES_KANBAN_TURN_RECOVERY", "3")
+    assert not should_recover_turn({"failed": True, "failure_retryable": verdict.retryable,
+                                    "failure_reason": verdict.reason.value},
+                                   attempt=0, task_id="test-worker")
+
+
+def test_m365_client_plan_error_not_reinterpreted_for_remote_similarly_named_model():
+    verdict = classify_api_error(error("invalid_client_plan", "Planner output invalid", "http422"),
+                                 provider="custom:other", model=MODEL, base_url="https://example.invalid/v1")
+    assert verdict.reason != FailoverReason.terminal_m365_integration
