@@ -1519,7 +1519,7 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     if tools_for_api is None:
         tools_for_api = agent.tools
     from agent.m365_direct_discovery import expose_for_request
-    tools_for_api = expose_for_request(agent, tools_for_api)
+    tools_for_api = expose_for_request(agent, tools_for_api, messages=api_messages)
     # The one place request_overrides are consumed: static /fast values are already pinned
     # in agent.request_overrides; auto/cold windows layer the fast override per request.
     request_overrides = effective_request_overrides(agent)

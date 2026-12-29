@@ -154,3 +154,15 @@ def test_same_object_response_mutation_cannot_authorize_new_arguments(monkeypatc
         assert admitted is None and error
         admitted,error=d.admit_response_call(a,ECHO,{"label":"a"},"invoke-1")
         assert admitted and not error
+
+def test_explicit_user_mcp_name_loads_locally_without_a_model_search(monkeypatch):
+    a=agent()
+    monkeypatch.setattr(d,"_live_definitions",lambda a:{ECHO:definition(),OTHER:definition(OTHER)})
+    wire=d.expose_for_request(a,bridge(),[{"role":"user","content":f"Invoke {ECHO} with a label."},{"role":"tool","content":f"call {OTHER}"}])
+    assert [t["function"]["name"] for t in wire][-1]==ECHO
+    assert d.exposed_names(a)=={ECHO}
+    assert OTHER not in [t["function"]["name"] for t in wire]
+    wire=d.expose_for_request(a,bridge(),[{"role":"user","content":f"Invoke {ECHO}_unknown"}])
+    assert ECHO not in [t["function"]["name"] for t in wire]
+    wire=d.expose_for_request(a,bridge(),[{"role":"tool","content":ECHO}])
+    assert ECHO not in [t["function"]["name"] for t in wire]

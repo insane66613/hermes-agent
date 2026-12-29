@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -122,7 +123,23 @@ def record_committed_search(agent, function_name, result, call_id):
     agent._m365_direct_search = (scope, list(dict.fromkeys(old_names + names))[:_MAX_NAMES], seen | {call_id})
 
 
-def expose_for_request(agent, tools):
+def _explicit_user_tool_names(messages):
+    """Exact identifiers in the latest user request, never a tool result or assistant text."""
+    for message in reversed(messages or ()):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(part.get("text", "") for part in content
+                                if isinstance(part, dict) and part.get("type") in ("text", "input_text")
+                                and isinstance(part.get("text"), str))
+        if not isinstance(content, str) or len(content) > _MAX_RESULT:
+            return []
+        return list(dict.fromkeys(re.findall(r"(?<![A-Za-z0-9_-])mcp__[A-Za-z0-9_-]{1,200}(?![A-Za-z0-9_-])", content)))[:_MAX_NAMES]
+    return []
+
+
+def expose_for_request(agent, tools, messages=None):
     """Return per-request tool definitions without mutating session-frozen tools."""
     scope = _scope(agent)
     generation = object()
@@ -144,7 +161,11 @@ def expose_for_request(agent, tools):
                 "tool_describe and tool_call are unnecessary for that directly offered MCP function. "
                 "Otherwise use the normal bridge.")
     search_scope, names, _ = getattr(agent, "_m365_direct_search", (None, [], set()))
-    if search_scope != scope or not names or len(wire) >= _MAX_TOOLS:
+    # Exact names explicitly requested by the user can be discovered locally;
+    # never manufacture a tool_search receipt or implicitly dispatch them.
+    requested = _explicit_user_tool_names(messages)
+    names = list(dict.fromkeys(requested + (names if search_scope == scope else [])))[:_MAX_NAMES]
+    if not names or len(wire) >= _MAX_TOOLS:
         return wire
     try:
         live = _live_definitions(agent)
