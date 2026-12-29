@@ -461,8 +461,8 @@ def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _Parse
     scope_block = None
     direct_admission = None
     if parse_error is None:
-        from agent.m365_direct_discovery import admit_direct_call
-        direct_admission, scope_block = admit_direct_call(agent, name, args, _pairing_tool_call_id(tool_call))
+        from agent.m365_direct_discovery import admit_response_call
+        direct_admission, scope_block = admit_response_call(agent, name, args, _pairing_tool_call_id(tool_call))
         if scope_block is None:
             name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
     return _ParsedCall(tool_call, name, args, [], parse_error, scope_block, direct_admission)

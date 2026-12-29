@@ -1474,6 +1474,7 @@ class _LoopState:
     # reports a prompt below threshold.
     max_compression_attempts: Any
     api_call_count: int = 0
+    m365_direct_snapshot: Any = None
     final_response: Any = None
     interrupted: bool = False
     failed: bool = False
@@ -1759,6 +1760,7 @@ def _run_conversation_turn(
 
         s.api_start_time, s.retry_count, s.max_retries = time.time(), 0, agent._api_max_retries
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
+        s.m365_direct_snapshot = None
         s.api_request_id = agent._current_api_request_id = f"{s.turn_id}:api:{s.api_call_count}"
 
         early_result = _run_api_retry_loop(agent, s)

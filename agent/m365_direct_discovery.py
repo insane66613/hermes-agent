@@ -10,6 +10,8 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 _MAX_NAMES = 6
@@ -165,8 +167,13 @@ def expose_for_request(agent, tools):
     return wire
 
 
+def _wire_state(agent):
+    value = getattr(agent, "_m365_direct_wire", None)
+    return value if isinstance(value, tuple) and len(value) == 3 and isinstance(value[1], dict) else (None, {}, None)
+
+
 def exposed_names(agent):
-    scope, wire, _generation = getattr(agent, "_m365_direct_wire", (None, {}, None))
+    scope, wire, _generation = _wire_state(agent)
     return set(wire) if scope is not None and scope == _scope(agent) else set()
 
 
@@ -181,11 +188,12 @@ class DirectAdmission:
     name: str
     call_id: str
     definition_json: str
+    request_id: str | None = None
 
 
 def admit_direct_call(agent, name, args, call_id):
     """Capture immutable admission on the parsed call, not the mutable agent."""
-    scope, wire, generation = getattr(agent, "_m365_direct_wire", (None, {}, None))
+    scope, wire, generation = _wire_state(agent)
     if name not in wire:
         return None, None
     if not isinstance(call_id, str) or not call_id:
@@ -202,10 +210,11 @@ def validate_admitted_call(agent, admission, name, args, call_id):
     """Check the exact advertised schema and request snapshot before dispatch."""
     if admission is None:
         return None
-    scope, wire, generation = getattr(agent, "_m365_direct_wire", (None, {}, None))
+    scope, wire, generation = _wire_state(agent)
     if (scope is None or scope != _scope(agent) or scope != admission.scope
             or generation is not admission.generation or name != admission.name
-            or call_id != admission.call_id):
+            or call_id != admission.call_id
+            or (admission.request_id is not None and admission.request_id != getattr(agent, "_current_api_request_id", None))):
         return "Discovered MCP tool exposure is stale. No tool was invoked."
     try:
         current = _live_definitions(agent).get(name)
@@ -226,3 +235,86 @@ def validate_exposed_call(agent, name, args):
     """Evaluate current exposure for diagnostics; execution uses the pinned admission."""
     _, error = admit_direct_call(agent, name, args, "diagnostic-only")
     return error
+
+
+@dataclass(frozen=True)
+class SentExposure:
+    scope: tuple | None
+    generation: object
+    request_id: str
+    direct_names: frozenset[str]
+    definitions: tuple[tuple[str, str], ...]
+
+    def deny(self):
+        return SentExposure(self.scope, self.generation, self.request_id, self.direct_names, ())
+
+
+_response_snapshot = ContextVar("m365_direct_response_snapshot", default=None)
+
+
+@contextmanager
+def response_scope(snapshot):
+    token = _response_snapshot.set(snapshot)
+    try:
+        yield
+    finally:
+        _response_snapshot.reset(token)
+
+
+def capture_draft(agent):
+    scope, wire, generation = _wire_state(agent)
+    return scope, generation, tuple((name, _canonical(definition)) for name, definition in wire.items())
+
+
+def capture_sent_exposure(agent, api_kwargs, request_id, draft):
+    """Derive authorization only from actual outbound tools after middleware."""
+    scope, generation, definitions = draft
+    if scope is None and _scope(agent) is None:
+        return None
+    declared = dict(definitions)
+    direct_names = set(declared)
+    sent = {}
+    duplicates = set()
+    independently_valid = getattr(agent, "valid_tool_names", ()) or ()
+    for tool in api_kwargs.get("tools") or ():
+        fn = (tool.get("function") or {}) if isinstance(tool, dict) else {}
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name.startswith("mcp__"):
+            continue
+        if name not in independently_valid:
+            direct_names.add(name)
+        if name in sent:
+            duplicates.add(name)
+        sent[name] = tool
+    matched = []
+    if scope == _scope(agent) and request_id and request_id == getattr(agent, "_current_api_request_id", None):
+        for name, definition in declared.items():
+            if name in sent and name not in duplicates and _canonical(sent[name]) == definition:
+                matched.append((name, definition))
+    return SentExposure(scope, generation, request_id, frozenset(direct_names), tuple(matched))
+
+
+def response_valid_names(agent, snapshot):
+    baseline = set(getattr(agent, "valid_tool_names", ()) or ())
+    if snapshot is None:
+        return baseline
+    return (baseline - snapshot.direct_names) | {name for name, _ in snapshot.definitions}
+
+
+def is_response_direct_name(snapshot, name):
+    return bool(snapshot and name in snapshot.direct_names)
+
+
+def admit_response_call(agent, name, args, call_id):
+    """Bind a direct call to the actual sent request snapshot at parse time."""
+    snapshot = _response_snapshot.get()
+    if not is_response_direct_name(snapshot, name):
+        if name in exposed_names(agent) and name not in (getattr(agent, "valid_tool_names", ()) or ()):
+            return None, "Discovered MCP call has no originating exposure. No tool was invoked."
+        return None, None
+    definition = dict(snapshot.definitions).get(name)
+    if definition is None or not call_id:
+        return None, "Discovered MCP call was not admitted by its originating request. No tool was invoked."
+    admission = DirectAdmission(snapshot.scope, snapshot.generation, name, call_id, definition, snapshot.request_id)
+    error = validate_admitted_call(agent, admission, name, args, call_id)
+    return (None, error) if error else (admission, None)

@@ -44,6 +44,7 @@ class ApiCallVerdict:
     response: Any
     thinking_spinner: Any
     interrupted: Any
+    m365_direct_snapshot: Any = None
 
 
 def _should_stream(agent: Any) -> bool:
@@ -89,11 +90,21 @@ def perform_api_call(
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
+    from agent.m365_direct_discovery import capture_draft, capture_sent_exposure
+    draft = capture_draft(agent)
+    m365_direct_snapshot = capture_sent_exposure(agent, api_kwargs, api_request_id, draft)
+    actual_response = None
+    actual_sends = 0
 
     def _verdict(action: str) -> ApiCallVerdict:
+        # Synthetic/replaced responses or multiple attempts within middleware
+        # cannot inherit a provider request's direct-call admission.
+        admitted_snapshot = m365_direct_snapshot
+        if admitted_snapshot is not None and (actual_sends != 1 or response is not actual_response):
+            admitted_snapshot = admitted_snapshot.deny()
         return ApiCallVerdict(
             action=action, response=response, thinking_spinner=thinking_spinner,
-            interrupted=interrupted,
+            interrupted=interrupted, m365_direct_snapshot=admitted_snapshot,
         )
 
     # Read here: the wires stamp their first output (``note_first_output``) on worker threads.
@@ -106,6 +117,7 @@ def perform_api_call(
     _use_streaming = _should_stream(agent)
 
     def _perform_api_call(next_api_kwargs):
+        nonlocal m365_direct_snapshot, actual_response, actual_sends
         from hermes_cli.middleware import llm_execution_middleware_active
 
         untouched = agent.api_mode != "codex_responses" and not llm_execution_middleware_active()
@@ -117,13 +129,16 @@ def perform_api_call(
                 sanitize_harmony_tokens=agent._is_codex_backend(),
             )
         _observe_sent_request(agent, next_api_kwargs, untouched=untouched)
+        m365_direct_snapshot = capture_sent_exposure(agent, next_api_kwargs, api_request_id, draft)
+        actual_sends += 1
         if _use_streaming:
-            return agent._interruptible_streaming_api_call(
+            actual_response = agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner
             )
+            return actual_response
         from agent import relay_llm
 
-        return relay_llm.execute(
+        actual_response = relay_llm.execute(
             next_api_kwargs,
             agent._interruptible_api_call,
             session_id=str(agent.session_id or ""),
@@ -137,6 +152,7 @@ def perform_api_call(
             },
             defer_logical_completion=True,
         )
+        return actual_response
 
     from hermes_cli.middleware import run_llm_execution_middleware
 

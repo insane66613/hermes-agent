@@ -52,6 +52,7 @@ def run_tool_round(
     system_message: Any, active_system_prompt: Any, compression_attempts: Any,
     max_compression_attempts: Any, final_response: Any, failed: Any, _turn_exit_reason: Any,
     truncated_tool_call_retries: Any, current_turn_user_idx: Any,
+    m365_direct_snapshot: Any = None,
 ) -> ToolRoundVerdict:
     """Execute one tool round in the exact original order. Persist-before-execute is a
     durability invariant: resume must see the executed block if a destructive tool restarts
@@ -80,7 +81,7 @@ def run_tool_round(
     _tvv = validate_tool_calls(
         agent, assistant_message, finish_reason, messages=messages,
         conversation_history=conversation_history, api_call_count=api_call_count,
-        effective_task_id=effective_task_id,
+        effective_task_id=effective_task_id, m365_direct_snapshot=m365_direct_snapshot,
     )
     if _tvv.action == "return":
         return _verdict("return", _tvv.result)
@@ -106,8 +107,8 @@ def run_tool_round(
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
     # matching result) while only valid ones dispatch.
     from agent.transports.video_read import VIDEO_READ_TOOL
-    from agent.m365_direct_discovery import exposed_names
-    _valid_names = {*agent.valid_tool_names, *exposed_names(agent), VIDEO_READ_TOOL}  # same set turn_tool_validation accepted
+    from agent.m365_direct_discovery import response_valid_names, response_scope
+    _valid_names = {*response_valid_names(agent, m365_direct_snapshot), VIDEO_READ_TOOL}
     _invalid_batch_calls = [
         tc for tc in assistant_message.tool_calls if tc.function.name not in _valid_names
     ] if _tvv.mixed_invalid_batch else []
@@ -177,7 +178,7 @@ def run_tool_round(
     maybe_prepare(agent, messages, origin="tool-batch")
 
     from agent.tool_attempts import record_tool_attempts
-    with record_tool_attempts(agent, assistant_msg):
+    with response_scope(m365_direct_snapshot), record_tool_attempts(agent, assistant_msg):
         agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 

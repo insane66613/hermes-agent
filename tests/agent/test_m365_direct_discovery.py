@@ -18,7 +18,7 @@ def definition(name=ECHO):
 def agent():
     return SimpleNamespace(api_mode="chat_completions", model="m365-copilot-gpt62-sol-reasoning",
         base_url="http://127.0.0.1:51828/openai/v1", session_id="one", _current_turn_id="turn-1",
-        valid_tool_names={"tool_search", "tool_describe", "tool_call"})
+        _current_api_request_id="request-1", valid_tool_names={"tool_search", "tool_describe", "tool_call"})
 
 
 def bridge():
@@ -105,12 +105,34 @@ def test_parsed_call_and_ref_carry_admission_without_rewriting_name_or_id(monkey
     a = agent()
     monkeypatch.setattr(d, "_live_definitions", lambda a: {ECHO: definition()})
     d.record_committed_search(a, "tool_search", result(ECHO), "search-1")
-    d.expose_for_request(a, bridge())
+    wire=d.expose_for_request(a, bridge())
+    sent=d.capture_sent_exposure(a, {"tools": wire}, "request-1", d.capture_draft(a))
     tool = SimpleNamespace(id="original-id", function=SimpleNamespace(name=ECHO, arguments='{"label":"x"}'))
-    parsed = _parse_tool_call(a, tool)
+    with d.response_scope(sent):
+        parsed = _parse_tool_call(a, tool)
     assert parsed.scope_block is None
     ref = parsed.ref("task")
     assert ref.name == ECHO and ref.call_id == "original-id" and ref.direct_admission
     assert tool.function.name == ECHO and tool.id == "original-id"
     d.expose_for_request(a, [])
     assert d.validate_admitted_call(a, ref.direct_admission, ref.name, ref.args, ref.call_id)
+
+def test_originating_wire_cannot_be_replaced_between_validation_and_parse(monkeypatch):
+    from agent.tool_executor import _parse_tool_call
+    a=agent()
+    a._current_api_request_id="request-1"
+    monkeypatch.setattr(d,"_live_definitions",lambda a:{ECHO:definition()})
+    d.record_committed_search(a,"tool_search",result(ECHO),"search-1")
+    wire=d.expose_for_request(a,bridge())
+    sent=d.capture_sent_exposure(a,{"tools":wire},"request-1",d.capture_draft(a))
+    assert ECHO in d.response_valid_names(a,sent)
+    d.expose_for_request(a,bridge())
+    tc=SimpleNamespace(id="invoke-1",function=SimpleNamespace(name=ECHO,arguments='{"label":"x"}'))
+    with d.response_scope(sent):
+        parsed=_parse_tool_call(a,tc)
+    assert parsed.scope_block and parsed.direct_admission is None
+    changed=copy.deepcopy(wire)
+    changed[-1]["function"]["parameters"]["additionalProperties"]=True
+    new_sent=d.capture_sent_exposure(a,{"tools":changed},"request-1",d.capture_draft(a))
+    assert ECHO not in d.response_valid_names(a,new_sent)
+    assert ECHO in new_sent.direct_names

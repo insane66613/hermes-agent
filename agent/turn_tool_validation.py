@@ -313,6 +313,7 @@ def _recover_invalid_json_args(
 def validate_tool_calls(
     agent: Any, assistant_message: Any, finish_reason: str, *, messages: list[dict[str, Any]],
     conversation_history: Any, api_call_count: int, effective_task_id: Any,
+    m365_direct_snapshot: Any = None,
 ) -> ToolValidationVerdict:
     """Validate ``assistant_message.tool_calls`` in place (ids uniquified, names
     repaired, dict/empty args normalized to JSON strings). Strikes for invalid names
@@ -326,8 +327,8 @@ def validate_tool_calls(
     turn_retry_receipt.resolve(agent, "provider_delay", turn_retry_receipt.REPAIRED)
     # The reserved client video_read tool is never offered as a function; only its Responses items produce it.
     from agent.transports.video_read import VIDEO_READ_TOOL
-    from agent.m365_direct_discovery import exposed_names
-    valid_names = {*agent.valid_tool_names, *exposed_names(agent), VIDEO_READ_TOOL}
+    from agent.m365_direct_discovery import response_valid_names, is_response_direct_name
+    valid_names = {*response_valid_names(agent, m365_direct_snapshot), VIDEO_READ_TOOL}
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolValidationVerdict:
         return ToolValidationVerdict(action=action, result=result, mixed_invalid_batch=_mixed_invalid_batch)
@@ -338,6 +339,8 @@ def validate_tool_calls(
     repaired_ids = set()
     for tc in tool_calls:
         if tc.function.name not in valid_names:
+            if is_response_direct_name(m365_direct_snapshot, tc.function.name):
+                continue  # inconsistent originating exposure cannot be repaired into a bridge call
             if _route_deferred_call(agent, tc):
                 repaired_ids.add(id(tc))
                 continue
