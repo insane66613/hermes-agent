@@ -90,7 +90,7 @@ def perform_api_call(
 ) -> ApiCallVerdict:
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
-    from agent.m365_direct_discovery import capture_draft, capture_sent_exposure
+    from agent.m365_direct_discovery import (capture_draft, capture_sent_exposure, record_provider_response, verify_provider_response)
     draft = capture_draft(agent)
     m365_direct_snapshot = capture_sent_exposure(agent, api_kwargs, api_request_id, draft)
     actual_response = None
@@ -102,6 +102,8 @@ def perform_api_call(
         admitted_snapshot = m365_direct_snapshot
         if admitted_snapshot is not None and (actual_sends != 1 or response is not actual_response):
             admitted_snapshot = admitted_snapshot.deny()
+        else:
+            admitted_snapshot = verify_provider_response(admitted_snapshot, response)
         return ApiCallVerdict(
             action=action, response=response, thinking_spinner=thinking_spinner,
             interrupted=interrupted, m365_direct_snapshot=admitted_snapshot,
@@ -135,6 +137,7 @@ def perform_api_call(
             actual_response = agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner
             )
+            m365_direct_snapshot = record_provider_response(m365_direct_snapshot, actual_response)
             return actual_response
         from agent import relay_llm
 
@@ -152,6 +155,7 @@ def perform_api_call(
             },
             defer_logical_completion=True,
         )
+        m365_direct_snapshot = record_provider_response(m365_direct_snapshot, actual_response)
         return actual_response
 
     from hermes_cli.middleware import run_llm_execution_middleware

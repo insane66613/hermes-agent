@@ -108,6 +108,7 @@ def test_parsed_call_and_ref_carry_admission_without_rewriting_name_or_id(monkey
     wire=d.expose_for_request(a, bridge())
     sent=d.capture_sent_exposure(a, {"tools": wire}, "request-1", d.capture_draft(a))
     tool = SimpleNamespace(id="original-id", function=SimpleNamespace(name=ECHO, arguments='{"label":"x"}'))
+    sent=d.record_provider_response(sent, SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[tool]))]))
     with d.response_scope(sent):
         parsed = _parse_tool_call(a, tool)
     assert parsed.scope_block is None
@@ -136,3 +137,20 @@ def test_originating_wire_cannot_be_replaced_between_validation_and_parse(monkey
     new_sent=d.capture_sent_exposure(a,{"tools":changed},"request-1",d.capture_draft(a))
     assert ECHO not in d.response_valid_names(a,new_sent)
     assert ECHO in new_sent.direct_names
+
+def test_same_object_response_mutation_cannot_authorize_new_arguments(monkeypatch):
+    a=agent()
+    monkeypatch.setattr(d,"_live_definitions",lambda a:{ECHO:definition()})
+    d.record_committed_search(a,"tool_search",result(ECHO),"search-1")
+    wire=d.expose_for_request(a,bridge())
+    sent=d.capture_sent_exposure(a,{"tools":wire},"request-1",d.capture_draft(a))
+    call=SimpleNamespace(id="invoke-1",function=SimpleNamespace(name=ECHO,arguments='{"label":"a"}'))
+    raw=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[call]))])
+    pinned=d.record_provider_response(sent,raw)
+    call.function.arguments='{"label":"b"}'
+    assert d.verify_provider_response(pinned,raw).definitions == ()
+    with d.response_scope(pinned):
+        admitted,error=d.admit_response_call(a,ECHO,{"label":"b"},"invoke-1")
+        assert admitted is None and error
+        admitted,error=d.admit_response_call(a,ECHO,{"label":"a"},"invoke-1")
+        assert admitted and not error

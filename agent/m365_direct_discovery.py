@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from contextvars import ContextVar
 from urllib.parse import urlsplit
@@ -244,6 +244,7 @@ class SentExposure:
     request_id: str
     direct_names: frozenset[str]
     definitions: tuple[tuple[str, str], ...]
+    provider_calls: tuple[tuple[str, str, str], ...] | None = None
 
     def deny(self):
         return SentExposure(self.scope, self.generation, self.request_id, self.direct_names, ())
@@ -313,8 +314,63 @@ def admit_response_call(agent, name, args, call_id):
             return None, "Discovered MCP call has no originating exposure. No tool was invoked."
         return None, None
     definition = dict(snapshot.definitions).get(name)
-    if definition is None or not call_id:
+    try:
+        origin = (call_id, name, _canonical(args))
+    except (TypeError, ValueError, RecursionError):
+        return None, "Discovered MCP call arguments cannot be verified. No tool was invoked."
+    if (definition is None or not call_id or snapshot.provider_calls is None
+            or origin not in snapshot.provider_calls):
         return None, "Discovered MCP call was not admitted by its originating request. No tool was invoked."
     admission = DirectAdmission(snapshot.scope, snapshot.generation, name, call_id, definition, snapshot.request_id)
     error = validate_admitted_call(agent, admission, name, args, call_id)
     return (None, error) if error else (admission, None)
+
+
+def _get(obj, field, default=None):
+    return obj.get(field, default) if isinstance(obj, dict) else getattr(obj, field, default)
+
+
+def _provider_call_records(snapshot, response):
+    """Capture semantic JSON arguments and exact provider IDs, never mutable SDK objects."""
+    try:
+        choices = _get(response, "choices")
+        message = _get(choices[0], "message") if choices else response
+        calls = _get(message, "tool_calls") or ()
+        if not isinstance(calls, (list, tuple)) or len(calls) > 64:
+            return None
+        records, seen = [], set()
+        for call in calls:
+            fn = _get(call, "function") or call
+            name = _get(fn, "name")
+            cid = _get(call, "id")
+            if cid in seen:
+                return None
+            seen.add(cid)
+            if name not in snapshot.direct_names:
+                continue
+            raw = _get(fn, "arguments")
+            if isinstance(raw, str):
+                if len(raw) > _MAX_RESULT:
+                    return None
+                raw = json.loads(raw)
+            if not isinstance(cid, str) or not cid or not isinstance(raw, dict):
+                return None
+            records.append((cid, name, _canonical(raw)))
+        return tuple(records)
+    except Exception:
+        return None
+
+
+def record_provider_response(snapshot, response):
+    if snapshot is None:
+        return None
+    records = _provider_call_records(snapshot, response)
+    return snapshot.deny() if records is None else replace(snapshot, provider_calls=records)
+
+
+def verify_provider_response(snapshot, response):
+    if snapshot is None:
+        return None
+    if snapshot.provider_calls is None or _provider_call_records(snapshot, response) != snapshot.provider_calls:
+        return snapshot.deny()
+    return snapshot
