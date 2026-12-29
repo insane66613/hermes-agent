@@ -969,6 +969,12 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
 
 def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     """Return False when the persisted runtime-identity lines are stale."""
+    # A cached system prompt from before client-relay support (or a route
+    # change with the same model name) must not retain conflicting guidance.
+    from agent.m365_direct_discovery import M365_RELAY_MARKER, uses_m365_client_relay
+    relay = bool(getattr(agent, "valid_tool_names", None)) and uses_m365_client_relay(agent)
+    if relay != (M365_RELAY_MARKER in prompt.splitlines()):
+        return False
     # Model/provider identity, then cwd drift.  A cwd change is a real content change (context
     # files, the workspace snapshot and the coding posture are all resolved from it), so it
     # still rebuilds; the runtime surface does not (agent/surface_switch.py).

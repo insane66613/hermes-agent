@@ -347,6 +347,62 @@ def test_stored_prompt_stamped_for_another_session_is_not_restored(monkeypatch, 
     assert not _stored_prompt_matches_runtime(_make_agent(session_id="child-sid", **fields), parent_prompt)
 
 
+class TestM365RelayGuidance:
+    def _guidance(self, **overrides):
+        from agent.system_prompt import _guidance_parts
+        fields = dict(model="m365-copilot-gpt62-sol-reasoning", provider="custom",
+                      api_mode="chat_completions", base_url="http://127.0.0.1:51828/openai/v1",
+                      valid_tool_names=["tool_search", "tool_describe", "tool_call"],
+                      _tool_use_enforcement=True, _execution_guidance=True,
+                      _parallel_tool_call_guidance=True)
+        fields.update(overrides)
+        return "\n".join(part for part in _guidance_parts(_make_agent(**fields)) if part)
+
+    def test_local_m365_uses_serial_client_result_contract(self):
+        text = self._guidance()
+        assert "M365 client tool relay" in text
+        assert "one tool request at a time" in text
+        assert "caller-provided result data" in text
+        assert "independent verification" in text
+        assert "# Parallel tool calls" not in text
+        assert "You MUST use your tools to take action" not in text
+        assert "Keep calling tools until: (1) the task is complete, AND (2) you have verified the result" not in text
+        assert "Do not fabricate" in text
+        assert "<external_state_verification>" in text
+        assert "confirm scope before executing" in text
+
+    @pytest.mark.parametrize("overrides", [
+        {"base_url": "https://example.com/v1"},
+        {"model": "gpt-example"},
+        {"api_mode": "responses"},
+    ])
+    def test_other_routes_retain_existing_guidance(self, overrides):
+        text = self._guidance(**overrides)
+        assert "# Parallel tool calls" in text
+        assert "You MUST use your tools to take action" in text
+        assert "M365 client tool relay" not in text
+
+    def test_relay_respects_disabled_general_guidance(self):
+        text = self._guidance(_tool_use_enforcement=False, _execution_guidance=False)
+        assert "M365 client tool relay" in text
+        assert "# Tool-use enforcement" not in text
+        assert "# Execution discipline" not in text
+
+    def test_stored_prompt_rebuilds_only_on_relay_mode_change(self):
+        from agent.conversation_loop import _stored_prompt_matches_runtime
+        from agent.m365_direct_discovery import M365_RELAY_MARKER
+        agent = _make_agent(model="m365-copilot-gpt62-sol-reasoning", provider="custom",
+                            api_mode="chat_completions", base_url="http://localhost:51828/openai/v1",
+                            valid_tool_names=["tool_search"])
+        with patch("agent.user_device_prompt.stored_prompt_matches_device", return_value=True):
+            assert not _stored_prompt_matches_runtime(agent, "old prompt")
+            assert _stored_prompt_matches_runtime(agent, M365_RELAY_MARKER + "\nrelay guidance")
+            agent.base_url = "https://example.com/v1"
+            assert not _stored_prompt_matches_runtime(agent, M365_RELAY_MARKER + "\nrelay guidance")
+            assert _stored_prompt_matches_runtime(agent, "ordinary prompt")
+    def test_no_tool_surface_does_not_inject_relay(self):
+        assert "M365 client tool relay" not in self._guidance(valid_tool_names=[])
+
 class TestExecutionGuidanceInjection:
     """Injection gate for OPENAI_MODEL_EXECUTION_GUIDANCE via
     ``agent.execution_guidance`` (auto/true/false/list).

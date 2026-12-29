@@ -563,13 +563,26 @@ _EXECUTION_GUIDANCE_LINE_TOOLS = {
 }
 
 
-def execution_guidance_text(valid_tool_names=None) -> str:
+def execution_guidance_text(valid_tool_names=None, *, client_relay=False) -> str:
     """OPENAI_MODEL_EXECUTION_GUIDANCE for the session's toolset (cache-safe: the toolset is fixed per session).
 
     Lines that tell the model to reach for a tool absent from the session's toolset would dangle, so they are
     dropped.
     """
     text = OPENAI_MODEL_EXECUTION_GUIDANCE
+    if client_relay:
+        # Adapt only our own static persistence block, not user or tool text.
+        # The rest of the execution, safety, and readback guidance is retained.
+        start = text.index("<tool_persistence>")
+        end = text.index("</tool_persistence>", start) + len("</tool_persistence>")
+        text = text[:start] + (
+            "<tool_persistence>\n"
+            "- Request a client tool when its result materially improves the answer.\n"
+            "- Wait for the matching returned data, then decide whether another request is needed.\n"
+            "- If a result is missing or ambiguous, report the uncertainty; do not replay an uncertain action.\n"
+            "- Complete the stated task using returned data; verify actual external changes when required.\n"
+            "</tool_persistence>"
+        ) + text[end:]
     if valid_tool_names is not None:
         valid_tool_names = set(valid_tool_names)
         for line, tools in _EXECUTION_GUIDANCE_LINE_TOOLS.items():

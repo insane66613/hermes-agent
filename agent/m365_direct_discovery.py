@@ -23,6 +23,25 @@ _MAX_ADDITIONAL = 48000
 _BRIDGE = {"tool_search", "tool_call"}
 
 
+M365_RELAY_MARKER = "# M365 client tool relay"
+
+
+def uses_m365_client_relay(agent):
+    """Identify the local M365 Chat Completions relay; changes guidance only."""
+    model = getattr(agent, "model", "")
+    base = getattr(agent, "base_url", "")
+    if (not isinstance(model, str) or not isinstance(base, str)
+            or getattr(agent, "api_mode", None) != "chat_completions"
+            or not model.removeprefix("WEB:").casefold().startswith("m365-copilot-")):
+        return False
+    try:
+        u = urlsplit(base)
+        return bool(u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost")
+                    and u.port and not u.username and not u.password and not u.query and not u.fragment
+                    and u.path.rstrip("/") in ("/v1", "/openai/v1"))
+    except ValueError:
+        return False
+
 def _scope(agent):
     model = getattr(agent, "model", "")
     base = getattr(agent, "base_url", "")
