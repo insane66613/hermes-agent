@@ -135,7 +135,13 @@ def _explicit_user_tool_names(messages):
                                 and isinstance(part.get("text"), str))
         if not isinstance(content, str) or len(content) > _MAX_RESULT:
             return []
-        return list(dict.fromkeys(re.findall(r"(?<![A-Za-z0-9_-])mcp__[A-Za-z0-9_-]{1,200}(?![A-Za-z0-9_-])", content)))[:_MAX_NAMES]
+        # Conservative syntactic selector: a question or explicit reversal uses
+        # ordinary discovery. Exposure alone never authorizes an invocation.
+        if "?" in content or re.search(r"\b(?:do\s+not|don['’]t|never)\s+(?:call|invoke|use)\b", content, re.IGNORECASE):
+            return []
+        # An explicit leading Call/Invoke selector, not a mention or quoted name.
+        match = re.match(r"(?i:^\s*(?:please\s+)?(?:call|invoke)\s+)(mcp__[A-Za-z0-9_-]{1,200})(?![A-Za-z0-9_-])", content)
+        return [match.group(1)] if match else []
     return []
 
 
@@ -164,13 +170,14 @@ def expose_for_request(agent, tools, messages=None):
     # Exact names explicitly requested by the user can be discovered locally;
     # never manufacture a tool_search receipt or implicitly dispatch them.
     requested = _explicit_user_tool_names(messages)
-    names = list(dict.fromkeys(requested + (names if search_scope == scope else [])))[:_MAX_NAMES]
+    names = list(dict.fromkeys((names if search_scope == scope else []) + requested))
     if not names or len(wire) >= _MAX_TOOLS:
         return wire
     try:
         live = _live_definitions(agent)
     except Exception:
         return wire
+    names = [name for name in names if name in live][:_MAX_NAMES]
     exposed = {}
     total = 0
     for name in names:

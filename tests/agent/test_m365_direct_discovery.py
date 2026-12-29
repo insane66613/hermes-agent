@@ -166,3 +166,22 @@ def test_explicit_user_mcp_name_loads_locally_without_a_model_search(monkeypatch
     assert ECHO not in [t["function"]["name"] for t in wire]
     wire=d.expose_for_request(a,bridge(),[{"role":"tool","content":ECHO}])
     assert ECHO not in [t["function"]["name"] for t in wire]
+
+def test_mentions_and_unknown_names_do_not_displace_committed_match(monkeypatch):
+    a=agent()
+    monkeypatch.setattr(d,"_live_definitions",lambda a:{ECHO:definition(),OTHER:definition(OTHER)})
+    d.record_committed_search(a,"tool_search",result(ECHO),"search-1")
+    text="Do not call " + OTHER + ". Quoted mention: mcp__a mcp__b mcp__c mcp__d mcp__e mcp__f"
+    d.expose_for_request(a,bridge(),[{"role":"user","content":text}])
+    assert d.exposed_names(a)=={ECHO}
+    d.expose_for_request(a,bridge(),[{"role":"user","content":"Call mcp__unknown"}])
+    assert d.exposed_names(a)=={ECHO}
+    d.expose_for_request(a,bridge(),[{"role":"user","content":f"The docs mention '{OTHER}'"}])
+    assert d.exposed_names(a)=={ECHO}
+
+def test_question_selector_and_explicit_reversal_do_not_preload(monkeypatch):
+    a=agent()
+    monkeypatch.setattr(d,"_live_definitions",lambda a:{ECHO:definition()})
+    for text in (f"Call {ECHO}? No, don't call it.", f"Call {ECHO} with a label. Do not invoke it."):
+        d.expose_for_request(a,bridge(),[{"role":"user","content":text}])
+        assert not d.exposed_names(a)
