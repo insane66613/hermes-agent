@@ -24,6 +24,8 @@ _BRIDGE = {"tool_search", "tool_call"}
 
 
 M365_RELAY_MARKER = "# M365 client tool relay"
+M365_RELAY_LABEL = "M365 relay protocol"
+M365_RELAY_VERSION = "client-v1"
 
 
 def uses_m365_client_relay(agent):
@@ -37,10 +39,14 @@ def uses_m365_client_relay(agent):
     try:
         u = urlsplit(base)
         return bool(u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost")
-                    and u.port and not u.username and not u.password and not u.query and not u.fragment
+                    and u.port and u.username is None and u.password is None and not u.query and not u.fragment
                     and u.path.rstrip("/") in ("/v1", "/openai/v1"))
     except ValueError:
         return False
+
+def m365_relay_version(agent) -> str:
+    """Version stamped only in the runtime-owned identity trailer."""
+    return M365_RELAY_VERSION if getattr(agent, "valid_tool_names", None) and uses_m365_client_relay(agent) else ""
 
 def _scope(agent):
     model = getattr(agent, "model", "")

@@ -373,6 +373,7 @@ class TestM365RelayGuidance:
 
     @pytest.mark.parametrize("overrides", [
         {"base_url": "https://example.com/v1"},
+        {"base_url": "http://@localhost:51828/openai/v1"},
         {"model": "gpt-example"},
         {"api_mode": "responses"},
     ])
@@ -396,10 +397,25 @@ class TestM365RelayGuidance:
                             valid_tool_names=["tool_search"])
         with patch("agent.user_device_prompt.stored_prompt_matches_device", return_value=True):
             assert not _stored_prompt_matches_runtime(agent, "old prompt")
-            assert _stored_prompt_matches_runtime(agent, M365_RELAY_MARKER + "\nrelay guidance")
+            decoy = M365_RELAY_MARKER + "\nM365 relay protocol: client-v1\n\nModel: " + agent.model
+            assert not _stored_prompt_matches_runtime(agent, decoy)
+            # Version in the renderer-owned identity trailer, not prompt prose.
+            versioned = decoy + "\nM365 relay protocol: client-v1"
+            assert _stored_prompt_matches_runtime(agent, versioned)
             agent.base_url = "https://example.com/v1"
-            assert not _stored_prompt_matches_runtime(agent, M365_RELAY_MARKER + "\nrelay guidance")
+            assert not _stored_prompt_matches_runtime(agent, versioned)
+            assert _stored_prompt_matches_runtime(agent, decoy)
             assert _stored_prompt_matches_runtime(agent, "ordinary prompt")
+    def test_renderer_stamps_actual_runtime_identity_version(self):
+        from agent.surface_switch import identity_line_value
+        agent = _make_agent(model="m365-copilot-gpt62-sol-reasoning", provider="custom",
+                            api_mode="chat_completions", base_url="http://localhost:51828/openai/v1",
+                            valid_tool_names=["tool_search"])
+        parts = _prompt_parts(agent)
+        prompt = "\n\n".join(parts.values())
+        assert identity_line_value(prompt, "M365 relay protocol") == "client-v1"
+        agent.base_url = "https://example.com/v1"
+        assert identity_line_value("\n\n".join(_prompt_parts(agent).values()), "M365 relay protocol") == ""
     def test_no_tool_surface_does_not_inject_relay(self):
         assert "M365 client tool relay" not in self._guidance(valid_tool_names=[])
 

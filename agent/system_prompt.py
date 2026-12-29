@@ -616,8 +616,10 @@ def _timestamp_line(agent: Any) -> str:
                            "— trust this over the start date for what day it is now; query tools for exact time.")
     if getattr(agent, "_bot_chat_timeless_prompt", False):
         timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
+    from agent.m365_direct_discovery import M365_RELAY_LABEL, m365_relay_version
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
-               ("Provider", agent.provider), ("Platform", agent.platform))
+               ("Provider", agent.provider), ("Platform", agent.platform),
+               (M365_RELAY_LABEL, m365_relay_version(agent)))
     return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
 
 
@@ -681,8 +683,8 @@ def _m365_relay_guidance() -> str:
 def _guidance_parts(agent: Any) -> list[str]:
     """Universal + tool-aware + model-gated guidance blocks, each gated by its config.yaml key."""
     parts: list[str] = []
-    from agent.m365_direct_discovery import uses_m365_client_relay
-    relay = bool(agent.valid_tool_names) and uses_m365_client_relay(agent)
+    from agent.m365_direct_discovery import m365_relay_version
+    relay = bool(m365_relay_version(agent))
     if agent.valid_tool_names:
         parts += [
             text for flag, text in (
