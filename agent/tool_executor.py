@@ -289,6 +289,7 @@ class _ToolCallRef:
     task_id: str
     call_id: str
     trace: list
+    direct_admission: Any = None
 
     def middleware_kwargs(self) -> dict[str, Any]:
         """Keyword form ``_run_agent_tool_execution_middleware`` (and tests patching it) expect."""
@@ -448,18 +449,23 @@ class _ParsedCall:
     middleware_trace: list
     parse_error: Optional[str]
     scope_block: Optional[str]
+    direct_admission: Any = None
 
     def ref(self, task_id: str) -> _ToolCallRef:
-        return _ToolCallRef(self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace)
+        return _ToolCallRef(self.name, self.args, task_id, _pairing_tool_call_id(self.tool_call), self.middleware_trace, self.direct_admission)
 
 
 def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _ParsedCall:
     name = _canonical_tool_name(tool_call.function.name)
     args, parse_error = _parse_tool_arguments(tool_call.function.arguments)
     scope_block = None
+    direct_admission = None
     if parse_error is None:
-        name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
-    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block)
+        from agent.m365_direct_discovery import admit_direct_call
+        direct_admission, scope_block = admit_direct_call(agent, name, args, _pairing_tool_call_id(tool_call))
+        if scope_block is None:
+            name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
+    return _ParsedCall(tool_call, name, args, [], parse_error, scope_block, direct_admission)
 
 
 @dataclass
@@ -1174,6 +1180,9 @@ def _commit_tool_result(
         landed = _flush_session_db_after_tool_progress(agent, messages, stage=f"tool result {function_name}")
     else:
         landed = land(tool_message, subdir_hints, notices)
+    if landed and not blocked and not is_error and function_name == 'tool_search':
+        from agent.m365_direct_discovery import record_committed_search
+        record_committed_search(agent, function_name, function_result, tool_call_id)
     if not landed:
         return None
 
@@ -1406,18 +1415,25 @@ class _ConcurrentBatch:
         start = time.time()
         blocked = dispatched = False
         facts = DispatchFacts()
+
+        def execute(next_args):
+            from agent.m365_direct_discovery import validate_admitted_call
+            if direct_error := validate_admitted_call(agent, ref.direct_admission, ref.name, next_args, ref.call_id):
+                return json.dumps({"error": direct_error})
+            return agent._invoke_tool(
+                ref.name, next_args, ref.task_id, ref.call_id,
+                messages=self.messages,
+                pre_tool_block_checked=True,
+                skip_tool_request_middleware=True,
+                skip_tool_execution_middleware=True,
+                tool_request_middleware_trace=list(ref.trace),
+            )
+
         try:
             managed = _run_agent_tool_execution_middleware(
                 agent,
                 **ref.middleware_kwargs(),
-                execute=lambda next_args: agent._invoke_tool(
-                    ref.name, next_args, ref.task_id, ref.call_id,
-                    messages=self.messages,
-                    pre_tool_block_checked=True,
-                    skip_tool_request_middleware=True,
-                    skip_tool_execution_middleware=True,
-                    tool_request_middleware_trace=list(ref.trace),
-                ),
+                execute=execute,
                 scope_block=scope_block,
                 display_index=index + 1,
                 begin_execution=self._begin_before_deadline(index, start_gate),
@@ -1745,6 +1761,9 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
 
     # Registry tools: post hook is owned by this executor (inner observer suppressed).
     def _execute(next_args: dict) -> Any:
+        from agent.m365_direct_discovery import validate_admitted_call
+        if direct_error := validate_admitted_call(agent, ref.direct_admission, function_name, next_args, tool_call_id):
+            return json.dumps({"error": direct_error})
         from tools import calls as call_path
 
         with call_path.suppress_post_tool_call_hook():

@@ -1,0 +1,116 @@
+"""M365 direct exposure is derived only from committed discovery and live scope."""
+import copy
+import json
+from types import SimpleNamespace
+
+from agent import m365_direct_discovery as d
+
+ECHO = "mcp__fixture__echo"
+OTHER = "mcp__fixture__other"
+
+
+def definition(name=ECHO):
+    return {"type": "function", "function": {"name": name, "description": "Return opaque receipt",
+        "parameters": {"type": "object", "properties": {"label": {"type": "string"}},
+                       "required": ["label"], "additionalProperties": False}}}
+
+
+def agent():
+    return SimpleNamespace(api_mode="chat_completions", model="m365-copilot-gpt62-sol-reasoning",
+        base_url="http://127.0.0.1:51828/openai/v1", session_id="one", _current_turn_id="turn-1",
+        valid_tool_names={"tool_search", "tool_describe", "tool_call"})
+
+
+def bridge():
+    return [definition(n) for n in ("tool_search", "tool_describe", "tool_call")]
+
+
+def result(*names):
+    return json.dumps({"results": [{"outcome": "found", "matches": list(names)}],
+                       "tools": {n: {"description": "untrusted description"} for n in names}})
+
+
+def test_committed_search_exposes_exact_local_schema_not_result_content(monkeypatch):
+    a = agent()
+    actual = definition()
+    monkeypatch.setattr(d, "_live_definitions", lambda a: {ECHO: actual})
+    original = bridge()
+    snapshot = copy.deepcopy(original)
+    d.record_committed_search(a, "tool_search", result(ECHO, OTHER), "id-1")
+    wire = d.expose_for_request(a, original)
+    assert original == snapshot
+    assert wire[-1] == actual
+    assert "untrusted description" not in json.dumps(wire)
+    assert d.exposed_names(a) == {ECHO}
+    assert a.valid_tool_names == {"tool_search", "tool_describe", "tool_call"}
+    assert d.validate_exposed_call(a, ECHO, {"label": "x"}) is None
+    assert d.validate_exposed_call(a, ECHO, {"label": 1})
+    assert d.validate_exposed_call(a, ECHO, {"label": "x", "extra": True})
+
+
+def test_scope_and_schema_changes_fail_closed_and_turn_does_not_carry(monkeypatch):
+    a = agent()
+    live = {ECHO: definition()}
+    monkeypatch.setattr(d, "_live_definitions", lambda a: live)
+    d.record_committed_search(a, "tool_search", result(ECHO), "id-1")
+    d.expose_for_request(a, bridge())
+    live.clear()
+    assert d.validate_exposed_call(a, ECHO, {"label":"valid"})
+    live[ECHO] = definition()
+    live[ECHO]["function"]["parameters"]["required"] = []
+    assert d.validate_exposed_call(a, ECHO, {"label":"valid"})
+    a._current_turn_id = "turn-2"
+    assert d.exposed_names(a) == set()
+    assert len(d.expose_for_request(a, bridge())) == 3
+
+
+def test_non_m365_or_restricted_wire_does_not_expose(monkeypatch):
+    a = agent()
+    monkeypatch.setattr(d, "_live_definitions", lambda a: {ECHO: definition()})
+    d.record_committed_search(a, "tool_search", result(ECHO), "id-1")
+    assert d.expose_for_request(a, [definition("tool_search")]) == [definition("tool_search")]
+    assert not d.exposed_names(a)
+    a.model = "not-m365"
+    assert d.expose_for_request(a, bridge()) == bridge()
+
+
+def test_no_partial_match_no_untrusted_schema_no_replay(monkeypatch):
+    a = agent()
+    monkeypatch.setattr(d, "_live_definitions", lambda a: {ECHO: definition(), OTHER: definition(OTHER)})
+    d.record_committed_search(a, "tool_describe", result(ECHO), "wrong")
+    d.record_committed_search(a, "tool_search", json.dumps({"results":[{"outcome":"partial","matches":[ECHO]}],"tools":{ECHO:{}}}), "partial")
+    assert len(d.expose_for_request(a, bridge())) == 3
+    d.record_committed_search(a, "tool_search", result(ECHO), "same")
+    d.record_committed_search(a, "tool_search", result(OTHER), "same")
+    assert {x["function"]["name"] for x in d.expose_for_request(a, bridge())} == {"tool_search","tool_describe","tool_call",ECHO}
+
+def test_admission_pins_json_types_and_exact_wire_snapshot(monkeypatch):
+    a = agent()
+    live = {ECHO: definition()}
+    live[ECHO]["function"]["parameters"]["properties"]["label"] = {"const": True}
+    monkeypatch.setattr(d, "_live_definitions", lambda a: live)
+    d.record_committed_search(a, "tool_search", result(ECHO), "search-1")
+    d.expose_for_request(a, bridge())
+    admitted, error = d.admit_direct_call(a, ECHO, {"label": True}, "invoke-1")
+    assert admitted is not None and error is None
+    live[ECHO]["function"]["parameters"]["properties"]["label"] = {"const": 1}
+    assert d.validate_admitted_call(a, admitted, ECHO, {"label": 1}, "invoke-1")
+    live[ECHO]["function"]["parameters"]["properties"]["label"] = {"const": True}
+    assert d.validate_admitted_call(a, admitted, ECHO, {"label": True}, "other-id")
+    d.expose_for_request(a, [])
+    assert d.validate_admitted_call(a, admitted, ECHO, {"label": True}, "invoke-1")
+
+def test_parsed_call_and_ref_carry_admission_without_rewriting_name_or_id(monkeypatch):
+    from agent.tool_executor import _parse_tool_call
+    a = agent()
+    monkeypatch.setattr(d, "_live_definitions", lambda a: {ECHO: definition()})
+    d.record_committed_search(a, "tool_search", result(ECHO), "search-1")
+    d.expose_for_request(a, bridge())
+    tool = SimpleNamespace(id="original-id", function=SimpleNamespace(name=ECHO, arguments='{"label":"x"}'))
+    parsed = _parse_tool_call(a, tool)
+    assert parsed.scope_block is None
+    ref = parsed.ref("task")
+    assert ref.name == ECHO and ref.call_id == "original-id" and ref.direct_admission
+    assert tool.function.name == ECHO and tool.id == "original-id"
+    d.expose_for_request(a, [])
+    assert d.validate_admitted_call(a, ref.direct_admission, ref.name, ref.args, ref.call_id)
