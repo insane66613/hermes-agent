@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -58,8 +59,19 @@ def _verdict(repo: Path, base: str, files: dict[str, str | None], capsys) -> tup
     return code, out
 
 
+def _require_nul_batch(repo: Path) -> None:
+    probe = subprocess.run(["git", "cat-file", "--batch", "-Z"], cwd=repo, input=b"",
+                           capture_output=True, timeout=10, check=False, env={**os.environ, "LC_ALL": "C"})
+    if probe.returncode and any(message in probe.stderr for message in (
+        b"unknown switch 'Z'", b"unknown option '-Z'", b"unknown option 'Z'"
+    )):
+        pytest.skip("NUL-delimited Git batch unavailable; fallback tested separately")
+    assert probe.returncode == 0, probe.stderr
+
+
 def test_historical_measure_batches_git_reads_without_changing_content(tmp_path, monkeypatch):
     repo, _ = _repo(tmp_path)
+    _require_nul_batch(repo)
     sources = {f"pkg/item {i}.py": f"VALUE = {i}\n" for i in range(24)}
     sources["pkg/bom.py"] = "\ufeffVALUE = 1\n"
     sources["pkg/empty.py"] = ""
@@ -84,6 +96,7 @@ def test_historical_measure_batches_git_reads_without_changing_content(tmp_path,
 
 def test_historical_batch_preserves_bounds_and_fails_closed(tmp_path, monkeypatch):
     repo, _ = _repo(tmp_path)
+    _require_nul_batch(repo)
     base = _commit(repo, {"pkg/first.py": "A = 1\r\n", "pkg/empty.py": ""})
     paths = ["pkg/first.py", "pkg/empty.py", "pkg/missing.py"]
     expected = {"pkg/first.py": gitio.read_file(repo, base, paths[0]), "pkg/empty.py": ""}
@@ -107,6 +120,43 @@ def test_historical_batch_preserves_bounds_and_fails_closed(tmp_path, monkeypatc
     monkeypatch.setattr(subprocess, "run", truncated_run)
     with pytest.raises(RuntimeError, match="truncated header"):
         gitio.read_files(repo, base, paths)
+
+
+@pytest.mark.parametrize("header,payload", [
+    (b"x" * 40 + b" blob 1", b"A"),
+    (b"a" * 40 + b" blob +1", b"A"),
+    (b"a" * 40 + b" blob 01", b"A"),
+    (b"a" * 40 + b" weird 1", b"A"),
+])
+def test_historical_batch_rejects_complete_malformed_headers(tmp_path, monkeypatch, header, payload):
+    def malformed(argv, *args, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, header + b"\0" + payload + b"\0", b"")
+    monkeypatch.setattr(subprocess, "run", malformed)
+    with pytest.raises(RuntimeError, match="malformed object header"):
+        gitio.read_files(tmp_path, "HEAD", ["pkg/a.py"])
+
+
+def test_historical_batch_older_git_fallback_is_locale_stable(tmp_path, monkeypatch):
+    repo, base = _repo(tmp_path)
+    expected = gitio.read_file(repo, base, "pkg/a.py")
+    real_run = subprocess.run
+
+    def older_git(argv, *args, **kwargs):
+        if argv[:2] == ["git", "cat-file"]:
+            assert kwargs.get("env", {}).get("LC_ALL") == "C"
+            return subprocess.CompletedProcess(argv, 129, b"", b"error: unknown switch 'Z'")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", older_git)
+    assert gitio.read_files(repo, base, ["pkg/a.py", "pkg/missing.py"]) == {"pkg/a.py": expected}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX filename byte preservation")
+def test_historical_batch_preserves_non_utf8_path(tmp_path):
+    repo, _ = _repo(tmp_path)
+    path = os.fsdecode(b"pkg/bad-\xff.py")
+    base = _commit(repo, {path: "VALUE = 7\n"})
+    assert gitio.read_files(repo, base, [path]) == {path: gitio.read_file(repo, base, path)}
 
 
 def test_ratchet_blocks_growth_new_and_swapped_violations(tmp_path, capsys):
