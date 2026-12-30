@@ -3,6 +3,12 @@
 Worker identity is supplied by the caller, not inferred from a daemon's environment.
 """
 
+# Typed terminal stop outcomes, not generic process crashes.
+KANBAN_PROVIDER_REFUSAL_EXIT_CODE = 79
+KANBAN_TERMINAL_INTEGRATION_EXIT_CODE = 80
+KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE = 81
+
+
 # Provider walls do not spend a Kanban task's retry budget.
 TRANSIENT_PROVIDER_REASONS = frozenset({
     "rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout",
@@ -35,13 +41,10 @@ def turn_exit_code(
         reason = result.get("failure_reason")
         if result.get("failure_retryable") is False:
             if reason in ("content_policy_blocked", "data_policy_denied"):
-                from hermes_cli.kanban_db import KANBAN_PROVIDER_REFUSAL_EXIT_CODE
                 return KANBAN_PROVIDER_REFUSAL_EXIT_CODE
             if reason == "terminal_m365_integration":
-                from hermes_cli.kanban_db import KANBAN_TERMINAL_INTEGRATION_EXIT_CODE
                 return KANBAN_TERMINAL_INTEGRATION_EXIT_CODE
             if reason == "provider_outcome_unknown":
-                from hermes_cli.kanban_db import KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE
                 return KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
@@ -67,3 +70,21 @@ def credential_failure_flags(exc) -> dict:
                     "credentials_terminal": bool(exc.relogin_required)}
         exc = exc.__cause__ or exc.__context__
     return {}
+
+
+def worker_exit_kind(code: int) -> tuple[str, int]:
+    """``(kind, code)`` for a worker's exit code, however it was observed."""
+    from hermes_cli import kanban_db as _kb
+    if code == 0:
+        return ("clean_exit", 0)
+    if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
+        return ("rate_limited", code)
+    if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
+        return ("terminal_provider", code)
+    if code == KANBAN_PROVIDER_REFUSAL_EXIT_CODE:
+        return ("provider_refused", code)
+    if code == KANBAN_TERMINAL_INTEGRATION_EXIT_CODE:
+        return ("terminal_integration_error", code)
+    if code == KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE:
+        return ("provider_outcome_unknown", code)
+    return ("nonzero_exit", code)

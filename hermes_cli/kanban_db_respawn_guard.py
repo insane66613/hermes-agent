@@ -10,12 +10,23 @@ keep reading/patching ``kanban_db_dispatch.check_respawn_guard``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 import sqlite3
 import time
 from typing import Any
 from typing import Iterator
 from typing import Optional
+
+# Route provenance belongs to the original claim, not the task's mutable override.
+# Unknown legacy runs deliberately do not enter the M365 retry budget.
+CLAIMED_M365 = (
+    "EXISTS (SELECT 1 FROM task_events e WHERE e.run_id=r.id "
+    "AND e.task_id=r.task_id AND e.kind='claimed' "
+    "AND json_extract(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, "
+    "'$.provider_override')='custom:m365-copilot')"
+)
+
 
 # Patterns in a failed run's recorded error that indicate a quota / auth
 # blocker. These errors won't resolve by retrying immediately — auto-block
@@ -90,7 +101,7 @@ def check_respawn_guard(
         # in-flight work or changing another provider's policy.
         peer = conn.execute(
             "SELECT r.ended_at FROM task_runs r WHERE r.outcome='rate_limited' "
-            "AND r.ended_at IS NOT NULL AND " + _kb._CLAIMED_M365 +
+            "AND r.ended_at IS NOT NULL AND " + CLAIMED_M365 +
             " ORDER BY r.ended_at DESC, r.id DESC LIMIT 1",
         ).fetchone()
         peer_ended = _kb._to_epoch(peer["ended_at"]) if peer else None
@@ -228,3 +239,85 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
 
 
 from hermes_cli import kanban_db as _kb
+
+
+@dataclass
+class DeadWorker:
+    """How ``detect_crashed_workers`` should book one dead worker."""
+
+    kind: str
+    code: Optional[int]
+    error_text: str
+    event_kind: str
+    event_payload: dict
+    protocol_violation: bool = False
+    rate_limited: bool = False
+    terminal_provider: bool = False
+    """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
+    credential/model — trips the breaker on this first occurrence."""
+
+    @property
+    def run_outcome(self) -> str:
+        # A rate-limited requeue is recorded as ``rate_limited`` so board history
+        # doesn't show a phantom crash for a quota wall.
+        if self.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}:
+            return "blocked"
+        return "rate_limited" if self.rate_limited else "crashed"
+
+
+def classify_terminal_stop(kind, code, pid, claimer):
+    """Terminal typed stops do not spend the crash budget or auto-reenter."""
+    if kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}:
+        reason = {
+            "provider_refused": "provider refusal; no replay authorized",
+            "terminal_integration_error": "terminal integration error; correct the fault before distinct work",
+            "provider_outcome_unknown": "provider outcome or teardown unknown; reconcile before any further send",
+        }[kind]
+        return DeadWorker(
+            kind, code, f"pid {pid} stopped: {reason}", kind,
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code,
+             "retryable": False},
+        )
+    return None
+
+
+def stop_after_worker_exit(conn, row, dead: DeadWorker) -> bool:
+    """Set the bounded terminal disposition using the exact original claim."""
+    terminal_stop = dead.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}
+    claimed_m365 = dead.rate_limited and conn.execute(
+        "SELECT 1 FROM task_runs r WHERE r.id=? AND r.task_id=? AND " + CLAIMED_M365,
+        (row["current_run_id"], row["id"]),
+    ).fetchone()
+    if claimed_m365:
+        # An explicit M365 worker may make at most two automatic
+        # reentries after its initial throttle. History is durable
+        # across cron ticks/restarts; owner must authorize distinct work.
+        prior_limits = conn.execute(
+            "SELECT COUNT(*) FROM task_runs r WHERE r.task_id=? AND r.outcome='rate_limited' AND " + CLAIMED_M365,
+            (row["id"],),
+        ).fetchone()[0]
+        if prior_limits >= 2:
+            terminal_stop = True
+            dead.event_kind = "rate_limit_exhausted"
+            dead.error_text = "M365 rate-limit retry budget exhausted; operator review required"
+            dead.event_payload["rate_limit_budget_exhausted"] = True
+            dead.event_payload["rate_limited_attempts"] = prior_limits + 1
+    return terminal_stop
+
+
+def record_terminal_stop(conn, task_id, dead: DeadWorker, source_status, run_id):
+    """Record sticky operator hold within the caller's reclaim transaction."""
+    from hermes_cli import kanban_db as _kb
+    # Stop atomically under the original PID/claim; never charge the
+    # crash breaker or release the refused task to another worker.
+    conn.execute(
+        "UPDATE tasks SET block_kind='needs_input', block_recurrences=1, "
+        "last_failure_error=? WHERE id=? AND status='blocked'",
+        (dead.error_text[:500], task_id),
+    )
+    # The blocked event is the durable sticky hold recognized by
+    # recompute_ready, even with a zero crash counter.
+    _kb._append_event(conn, task_id, "blocked", {
+        "kind": "needs_input", "reason": dead.error_text,
+        "disposition": dead.event_kind, "source_status": source_status,
+    }, run_id=run_id)

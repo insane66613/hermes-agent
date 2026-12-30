@@ -62,7 +62,7 @@ from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforc
 from tools.context import bound_call_abandoned, bound_tool_progress, hosted_tool_refusal, propagate_context_to_thread
 from tools.results import (
     result_environment,
-    maybe_persist_tool_result,
+    maybe_persist_tool_result, persist_multimodal_text_parts,
     enforce_turn_budget,
     extract_persisted_path,
 )
@@ -1204,7 +1204,7 @@ def _spill_tool_result(ref: _ToolCallRef, result, budget: BudgetConfig):
     """``result`` with its oversized text spilled to a file, a preview in its place."""
     env = result_environment(ref.task_id)
     if _is_multimodal_tool_result(result):
-        return _persist_multimodal_text_parts(result, ref.name, ref.call_id, env, budget)
+        return persist_multimodal_text_parts(result, ref.name, ref.call_id, env, budget, persist=maybe_persist_tool_result)
     return maybe_persist_tool_result(content=result, tool_name=ref.name, tool_use_id=ref.call_id, env=env, config=budget)
 
 
@@ -1221,37 +1221,6 @@ def _tool_result_row(agent, ref: _ToolCallRef, spilled, subdir_hints: str, facts
         ref.name, content, ref.call_id, effect_disposition=effect_disposition or facts.effect_disposition,
         untrusted_source=facts.untrusted_source or untrusted_bridge_entry(ref.name, ref.args),
     )
-
-
-def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: str, env, budget: BudgetConfig) -> dict:
-    """Spill oversized TEXT parts of a multimodal envelope through the same persistence policy as
-    string results (#95429). A ``browser_exec`` call that captured a screenshot bakes its full
-    stdout into the envelope's text part, which used to bypass ``maybe_persist_tool_result``
-    entirely and ride every later request inline. Image parts are left untouched (their size is
-    governed by the vision embed budget); a fresh dict is returned so history is never mutated."""
-    parts = result.get("content") or []
-    bounded_parts, first_replacement, spilled = [], None, 0
-    for part in parts:
-        text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
-        if isinstance(text, str):
-            # One spill file per part: a second oversized part under the same id would overwrite the first's file.
-            part_id = tool_call_id if not spilled else f"{tool_call_id}_part{spilled}"
-            replaced = maybe_persist_tool_result(content=text, tool_name=tool_name, tool_use_id=part_id,
-                                                 env=env, config=budget)
-            if replaced != text:
-                part = {**part, "text": replaced}
-                first_replacement = first_replacement or replaced
-                spilled += 1
-        bounded_parts.append(part)
-    if first_replacement is None:
-        return result
-    bounded = {**result, "content": bounded_parts}
-    summary = bounded.get("text_summary")
-    # The summary is a subset of the (already spilled) part text: reuse that bounded reference instead
-    # of a second persist under the same id, which would overwrite the spill file with the summary.
-    if isinstance(summary, str) and len(summary) > budget.resolve_threshold(tool_name):
-        bounded["text_summary"] = first_replacement
-    return bounded
 
 
 def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tools: int, budget: BudgetConfig) -> None:

@@ -135,25 +135,22 @@ def test_native_response_boundary_fails_closed(mutation):
     request(transport, [tool(MCP)])
     reply = returned("lookup", "mcp__alpha")
     item = reply.output[0]
-    if mutation == "missing-id":
-        item.call_id = None
-    elif mutation == "missing-item":
-        item.id = ""
-    elif mutation == "incomplete":
-        item.status = "incomplete"
-    elif mutation == "duplicate":
-        reply.output.append(item)
-    elif mutation == "wrong-schema":
-        item.arguments = '{"unknown":true}'
-    elif mutation == "bare":
+    def set_bare():
         item.namespace = None
         item.name = MCP
-    elif mutation == "unknown":
-        item.namespace = "mcp__beta"
-    elif mutation == "native-output":
-        item.type = "tool_search_output"
-    elif mutation == "bad-json":
-        item.arguments = '{"a":1,"a":2}'
+
+    mutations = {
+        "missing-id": lambda: setattr(item, "call_id", None),
+        "missing-item": lambda: setattr(item, "id", ""),
+        "incomplete": lambda: setattr(item, "status", "incomplete"),
+        "duplicate": lambda: reply.output.append(item),
+        "wrong-schema": lambda: setattr(item, "arguments", '{"unknown":true}'),
+        "bare": set_bare,
+        "unknown": lambda: setattr(item, "namespace", "mcp__beta"),
+        "native-output": lambda: setattr(item, "type", "tool_search_output"),
+        "bad-json": lambda: setattr(item, "arguments", '{"a":1,"a":2}'),
+    }
+    mutations[mutation]()
     with pytest.raises(ValueError):
         transport.validate_m365_namespace_response(reply)
 
@@ -301,3 +298,133 @@ def test_review_sdk_invalid_response_one_dispatch_invalid_route_zero():
                                      base_url=BASE)
         assert not verdict.retryable and not verdict.should_fallback
     assert len(sent) == 1
+
+
+@pytest.fixture
+def _no_codex_backoff(monkeypatch):
+    import time
+    monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **k: 0.0)
+    monkeypatch.setattr(time, "sleep", lambda *_a, **_k: None)
+
+
+M365_NAMESPACE_BASE = "http://127.0.0.1:8014/v1"
+M365_NAMESPACE_MODEL = "m365-copilot-gpt62-sol-reasoning"
+M365_NAMESPACE_MCP = "mcp__alpha__lookup"
+
+
+def _namespace_tool(name):
+    parameters = {"type":"object", "properties":{}, "additionalProperties":False}
+    if name == "tool_search":
+        parameters["properties"]["queries"] = {"type":"array","items":{"type":"string"}}
+        parameters["required"] = ["queries"]
+    return {"type":"function","function":{"name":name,"description":name,"parameters":parameters}}
+
+
+def _namespace_production_agent(monkeypatch, base=M365_NAMESPACE_BASE, tools=None):
+    from tests.agent.test_run_agent_codex_responses import _patch_agent_bootstrap
+    import run_agent
+    _patch_agent_bootstrap(monkeypatch)
+    agent = run_agent.AIAgent(
+        model=M365_NAMESPACE_MODEL, provider="custom:m365-copilot", api_mode="codex_responses",
+        base_url=base, api_key="fixture", quiet_mode=True, max_iterations=3,
+        skip_context_files=True, skip_memory=True,
+        request_overrides={"extra_body":{"m365_responses_namespace": True}},
+    )
+    agent._cleanup_task_resources = lambda task_id: None
+    agent._persist_session = lambda messages, history=None: None
+    agent._save_trajectory = lambda messages, user_message, completed: None
+    agent._disable_streaming = True
+    agent.tools = tools or [_namespace_tool(M365_NAMESPACE_MCP)]
+    agent.valid_tool_names = {t["function"]["name"] for t in agent.tools}
+    return agent
+
+
+@pytest.mark.parametrize("invalid_route", [False, True])
+def test_production_dispatcher_namespace_terminal_no_second_send(monkeypatch, invalid_route, _no_codex_backoff):
+    import httpx
+    from openai import OpenAI
+    from agent.m365_responses_namespace import M365NamespaceError
+    base = "https://example.invalid/v1" if invalid_route else M365_NAMESPACE_BASE
+    agent = _namespace_production_agent(monkeypatch, base=base)
+    sends, fallbacks = [], []
+    # Real production loop, transport build/preflight, validation and failure
+    # handling. Mock only final SDK HTTP boundary; no external requests.
+    def handler(req):
+        sends.append(str(req.url))
+        return httpx.Response(200, json={
+            "id": "resp_bad", "object": "response", "created_at": 1.0, "model": M365_NAMESPACE_MODEL,
+            "status": "completed", "output": [{"type": "function_call", "name":"lookup",
+                "namespace":"mcp__wrong","call_id":"call_bad","arguments":"{}"}]})
+    def fallback(*args, **kwargs):
+        fallbacks.append((args, kwargs))
+        return False
+    monkeypatch.setattr(agent, "_try_activate_fallback", fallback)
+    # Provide a genuine available fallback so production cannot skip checking
+    # it solely because no fallback route was configured.
+    agent._fallback_chain = [{"provider":"custom:fixture-fallback","model":"other",
+                              "base_url":"https://fallback.invalid/v1"}]
+    with OpenAI(base_url=base, api_key="fixture", http_client=httpx.Client(
+        transport=httpx.MockTransport(handler)
+    )) as client:
+        monkeypatch.setattr(agent, "_interruptible_api_call", lambda kwargs: client.responses.create(**kwargs))
+        if invalid_route:
+            try:
+                result = agent.run_conversation("Read the record.")
+            except M365NamespaceError:
+                pass
+            else:
+                assert result.get("failed") or not result.get("completed")
+                assert result.get("failure_reason") == "terminal_m365_integration"
+                assert result.get("failure_retryable") is False
+        else:
+            result = agent.run_conversation("Read the record.")
+            assert result.get("failed") or not result.get("completed")
+            assert result["failure_reason"] == "terminal_m365_integration"
+            assert result.get("failure_retryable") is False
+    assert fallbacks == []
+    assert sends == ([] if invalid_route else [M365_NAMESPACE_BASE + "/responses"])
+
+
+def test_production_builder_forwards_independent_deferral_to_sdk(monkeypatch, _no_codex_backoff):
+    import httpx
+    from openai import OpenAI
+    from agent.m365_direct_discovery import _scope, m365_deferred_names
+    from agent.m365_responses_namespace import M365NamespaceError
+    eager, deferred = M365_NAMESPACE_MCP, "mcp__alpha__details"
+    agent = _namespace_production_agent(monkeypatch, tools=[_namespace_tool("tool_search"),
+         _namespace_tool("tool_call"), _namespace_tool(eager)])
+    agent._current_turn_id = "fixture-turn"
+    monkeypatch.setattr("agent.m365_direct_discovery._live_definitions", lambda agent: {
+        eager: _namespace_tool(eager), deferred: _namespace_tool(deferred)})
+    # A known matched schema is available in the current direct catalog; no
+    # matching committed receipt exists. The independently deferred member
+    # must remain locked even when offered beside an eager sibling.
+    agent._m365_direct_search = (_scope(agent), [deferred], {"call_fixture"})
+    kwargs = agent._build_api_kwargs([{"role":"user","content":"Read a record"}])
+    transport = agent._get_transport()
+    wire = transport.preflight_kwargs(kwargs, allow_stream=True)
+    assert deferred in m365_deferred_names(agent)
+    sends = []
+    def handler(req):
+        payload = json.loads(req.content)
+        sends.append(payload)
+        name = "details" if len(sends) == 1 else "lookup"
+        return httpx.Response(200, json={
+            "id": "resp_fixture", "object":"response","created_at":1.0,"model":M365_NAMESPACE_MODEL,
+            "status":"completed","output":[{"type":"function_call","name":name,
+                "namespace":"mcp__alpha","call_id":"call_fixture_" + name,"arguments":"{}"}]})
+    with OpenAI(base_url=M365_NAMESPACE_BASE, api_key="fixture", http_client=httpx.Client(
+        transport=httpx.MockTransport(handler)
+    )) as client:
+        response = client.responses.create(**wire)
+        with pytest.raises(M365NamespaceError, match="committed search"):
+            transport.validate_m365_namespace_response(response)
+        group = next(t for t in sends[0]["tools"] if t["type"] == "namespace")
+        assert {x["name"]: x.get("defer_loading", False) for x in group["tools"]} == {
+            "lookup": False, "details": True}
+        assert "m365_responses_namespace" not in sends[0]
+        # Build a fresh real request for the eager positive control.
+        kwargs = agent._build_api_kwargs([{"role":"user","content":"Read a record"}])
+        wire = agent._get_transport().preflight_kwargs(kwargs, allow_stream=True)
+        good = client.responses.create(**wire)
+        assert agent._get_transport().normalize_response(good).tool_calls[0].name == eager

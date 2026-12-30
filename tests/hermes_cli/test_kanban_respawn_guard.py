@@ -109,3 +109,116 @@ def test_respawn_guard_cleared_stamp_lets_operator_retry(kanban_home):
         assert kb.unblock_task(conn, tid)
         assert kb.get_task(conn, tid).status == "ready"
         assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def _exited_status(code: int) -> int:
+    """Raw wait-status for an exited child."""
+    return code << 8
+
+
+@pytest.mark.parametrize("reason,code,event", [
+    ("content_policy_blocked", 79, "provider_refused"),
+    ("terminal_m365_integration", 80, "terminal_integration_error"),
+    ("provider_outcome_unknown", 81, "provider_outcome_unknown"),
+])
+def test_terminal_turn_disposition_blocks_without_crash_budget(kanban_home, monkeypatch, reason, code, event):
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+    from hermes_cli.turn_exit import turn_exit_code
+
+    assert turn_exit_code({"failed": True, "failure_reason": reason,
+                           "failure_retryable": False}, kanban_worker=True) == code
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="terminal-stop", assignee="a", max_retries=5)
+        assert kb.claim_task(conn, tid, claimer=f"{host}:w0") is not None
+        pid = 71031
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+        conn.commit()
+        _kbd._record_worker_exit(pid, _exited_status(code))
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid not in crashed
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.consecutive_failures == 0
+        assert task.block_kind == "needs_input"
+        assert conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id=? AND kind=?",
+                            (tid, event)).fetchone()[0] == 1
+        assert conn.execute("SELECT outcome FROM task_runs WHERE task_id=?", (tid,)).fetchone()[0] == "blocked"
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def test_m365_rate_limit_budget_is_bounded_and_sticky(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="limited", assignee="a",
+                             model_override="m365-copilot-gpt62-sol-reasoning",
+                             provider_override="custom:m365-copilot")
+        for i in range(3):
+            assert kb.claim_task(conn, tid, claimer=f"{host}:w{i}") is not None
+            pid = 71100 + i
+            conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+            conn.commit()
+            _kbd._record_worker_exit(pid, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+            _kbd.detect_crashed_workers(conn)
+            task = kb.get_task(conn, tid)
+            assert task.status == ("blocked" if i == 2 else "ready")
+            assert task.consecutive_failures == 0
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id=? AND outcome='rate_limited'",
+                            (tid,)).fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id=? AND kind='rate_limit_exhausted'",
+                            (tid,)).fetchone()[0] == 1
+
+
+def test_m365_shared_cooldown_defers_other_task(kanban_home, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    with kbc.connect() as conn:
+        kwargs = {"assignee": "a", "model_override": "m365-copilot-gpt62-sol-reasoning",
+                  "provider_override": "custom:m365-copilot"}
+        first = kb.create_task(conn, title="limited one", **kwargs)
+        second = kb.create_task(conn, title="limited two", **kwargs)
+        assert kb.claim_task(conn, first) is not None
+        kb._end_run(conn, first, outcome="rate_limited")
+        conn.commit()
+        # A subsequent override cannot erase the actual originating route.
+        kb.set_model_override(conn, first, "other-model", "custom:other")
+        assert kbd.check_respawn_guard(conn, second) == "rate_limit_cooldown"
+
+
+def test_m365_budget_excludes_previous_other_route(kanban_home, monkeypatch):
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="switched", assignee="a",
+                             model_override="other-model", provider_override="custom:other")
+        peer = kb.create_task(conn, title="peer", assignee="a",
+                              model_override="m365-copilot-gpt62-sol-reasoning",
+                              provider_override="custom:m365-copilot")
+        for i in range(3):
+            if i == 2:
+                kb.set_model_override(conn, tid, "m365-copilot-gpt62-sol-reasoning", "custom:m365-copilot")
+                assert kbd.check_respawn_guard(conn, peer) is None
+            assert kb.claim_task(conn, tid, claimer=f"{host}:w{i}") is not None
+            # Even a mid-run edit applies to the next claim, not this receipt.
+            if i == 2:
+                kb.set_model_override(conn, tid, "other-model", "custom:other")
+            pid = 71200 + i
+            conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+            conn.commit()
+            _kbd._record_worker_exit(pid, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+            _kbd.detect_crashed_workers(conn)
+            assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, peer) == "rate_limit_cooldown"

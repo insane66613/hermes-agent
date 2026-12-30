@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 
 from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
+from hermes_cli.turn_exit import worker_exit_kind
+from hermes_cli.kanban_db_respawn_guard import DeadWorker, classify_terminal_stop, record_terminal_stop, stop_after_worker_exit
 
 # Keep a little wall-clock budget for the worker to observe a terminal timeout
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
@@ -205,27 +207,10 @@ def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     raw = int(raw)
     signal_number = raw & 0x7F
     if signal_number == 0:
-        return _exit_code_kind((raw >> 8) & 0xFF)
+        return worker_exit_kind((raw >> 8) & 0xFF)
     if signal_number != 0x7F:
         return ("signaled", signal_number)
     return ("unknown", None)
-
-
-def _exit_code_kind(code: int) -> tuple[str, int]:
-    """``(kind, code)`` for a worker's exit code, however it was observed."""
-    if code == 0:
-        return ("clean_exit", 0)
-    if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
-        return ("rate_limited", code)
-    if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
-        return ("terminal_provider", code)
-    if code == _kb.KANBAN_PROVIDER_REFUSAL_EXIT_CODE:
-        return ("provider_refused", code)
-    if code == _kb.KANBAN_TERMINAL_INTEGRATION_EXIT_CODE:
-        return ("terminal_integration_error", code)
-    if code == _kb.KANBAN_UNCERTAIN_PROVIDER_EXIT_CODE:
-        return ("provider_outcome_unknown", code)
-    return ("nonzero_exit", code)
 
 
 _EXIT_TRAILER_RE = re.compile(
@@ -1009,34 +994,10 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     return " ".join(lines)[-400:]
 
 
-@dataclass
-class _DeadWorker:
-    """How ``detect_crashed_workers`` should book one dead worker."""
-
-    kind: str
-    code: Optional[int]
-    error_text: str
-    event_kind: str
-    event_payload: dict
-    protocol_violation: bool = False
-    rate_limited: bool = False
-    terminal_provider: bool = False
-    """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
-    credential/model — trips the breaker on this first occurrence."""
-
-    @property
-    def run_outcome(self) -> str:
-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
-        if self.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}:
-            return "blocked"
-        return "rate_limited" if self.rate_limited else "crashed"
-
-
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
     board: Optional[str] = None,
-) -> _DeadWorker:
+) -> DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
@@ -1059,7 +1020,7 @@ def _classify_dead_worker_exit(
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
-) -> _DeadWorker:
+) -> DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
     ``exit_code`` is the authority's exact-run result for a managed worker (a child of the
@@ -1071,16 +1032,16 @@ def _classify_dead_worker_exit(
     """
     kind, code = _classify_worker_exit(pid)
     if exit_code is not None:
-        kind, code = _exit_code_kind(int(exit_code))
+        kind, code = worker_exit_kind(int(exit_code))
     elif kind == "unknown" and task_id:
         logged = _worker_log_exit_code(task_id, board=board)
         if logged is not None:
-            kind, code = _exit_code_kind(logged)
+            kind, code = worker_exit_kind(logged)
     if kind == "clean_exit":
         # rc=0 while still ``running``: usually the work succeeded and only the
         # paperwork was skipped; the corrective sentence reaches the retry
         # worker via ``build_worker_context``.
-        return _DeadWorker(
+        return DeadWorker(
             kind, code, _PROTOCOL_VIOLATION_ERROR, "protocol_violation",
             # ``protocol_violation`` is the durable marker for
             # _protocol_violation_streak: _end_run copies this payload into the
@@ -1091,29 +1052,20 @@ def _classify_dead_worker_exit(
     if kind == "rate_limited":
         # Quota wall — NOT a task failure. Release to the source phase and do
         # NOT count a failure so a long quota window can't trip the breaker.
-        return _DeadWorker(
+        return DeadWorker(
             kind, code,
             f"pid {pid} exited rate-limited (quota wall) — requeued without counting a failure",
             "rate_limited",
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
         )
-    if kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}:
-        reason = {
-            "provider_refused": "provider refusal; no replay authorized",
-            "terminal_integration_error": "terminal integration error; correct the fault before distinct work",
-            "provider_outcome_unknown": "provider outcome or teardown unknown; reconcile before any further send",
-        }[kind]
-        return _DeadWorker(
-            kind, code, f"pid {pid} stopped: {reason}", kind,
-            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code,
-             "retryable": False},
-        )
+    if terminal := classify_terminal_stop(kind, code, pid, claimer):
+        return terminal
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
         # revoked, model gone): every further spawn would hit the same wall, so
         # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
-        return _DeadWorker(
+        return DeadWorker(
             kind, code,
             f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
             "this profile's credential or model — fix the configuration, then unblock.",
@@ -1131,7 +1083,7 @@ def _classify_dead_worker_exit(
     if code is not None and kind != "unknown":
         event_payload["exit_kind"] = kind
         event_payload["exit_code"] = code
-    return _DeadWorker(kind, code, error_text, "crashed", event_payload)
+    return DeadWorker(kind, code, error_text, "crashed", event_payload)
 
 
 @dataclass
@@ -1143,7 +1095,7 @@ class _CrashSweep:
     terminal_stops: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
-    crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
+    crash_details: list[tuple[str, int, str, DeadWorker]] = field(default_factory=list)
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
@@ -1180,25 +1132,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
-            terminal_stop = dead.kind in {"provider_refused", "terminal_integration_error", "provider_outcome_unknown"}
-            claimed_m365 = dead.rate_limited and conn.execute(
-                "SELECT 1 FROM task_runs r WHERE r.id=? AND r.task_id=? AND " + _kb._CLAIMED_M365,
-                (row["current_run_id"], row["id"]),
-            ).fetchone()
-            if claimed_m365:
-                # An explicit M365 worker may make at most two automatic
-                # reentries after its initial throttle. History is durable
-                # across cron ticks/restarts; owner must authorize distinct work.
-                prior_limits = conn.execute(
-                    "SELECT COUNT(*) FROM task_runs r WHERE r.task_id=? AND r.outcome='rate_limited' AND " + _kb._CLAIMED_M365,
-                    (row["id"],),
-                ).fetchone()[0]
-                if prior_limits >= 2:
-                    terminal_stop = True
-                    dead.event_kind = "rate_limit_exhausted"
-                    dead.error_text = "M365 rate-limit retry budget exhausted; operator review required"
-                    dead.event_payload["rate_limit_budget_exhausted"] = True
-                    dead.event_payload["rate_limited_attempts"] = prior_limits + 1
+            terminal_stop = stop_after_worker_exit(conn, row, dead)
             source_status = _kb._retry_status_for_run(conn, row["id"])
             retry_status = "blocked" if terminal_stop else source_status
             dead.event_payload["retry_status"] = retry_status
@@ -1230,19 +1164,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "retry_status": retry_status,
             })
             if terminal_stop:
-                # Stop atomically under the original PID/claim; never charge the
-                # crash breaker or release the refused task to another worker.
-                conn.execute(
-                    "UPDATE tasks SET block_kind='needs_input', block_recurrences=1, "
-                    "last_failure_error=? WHERE id=? AND status='blocked'",
-                    (dead.error_text[:500], row["id"]),
-                )
-                # The blocked event is the durable sticky hold recognized by
-                # recompute_ready, even with a zero crash counter.
-                _kb._append_event(conn, row["id"], "blocked", {
-                    "kind": "needs_input", "reason": dead.error_text,
-                    "disposition": dead.event_kind, "source_status": source_status,
-                }, run_id=run_id)
+                record_terminal_stop(conn, row["id"], dead, source_status, run_id)
                 sweep.terminal_stops.append(row["id"])
                 continue
             if dead.rate_limited or dead.protocol_violation:

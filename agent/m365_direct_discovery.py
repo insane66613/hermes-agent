@@ -139,7 +139,7 @@ def _schema_size(definition):
         validator_for(schema).check_schema(schema)
         size = len(json.dumps(definition, ensure_ascii=True, allow_nan=False))
         return size if size <= _MAX_SCHEMA else None
-    except Exception:
+    except Exception:  # health: allow BLE001 -- untrusted schema validators may raise plugin-specific exceptions; deny schema without exposing contents
         return None
 
 
@@ -195,7 +195,7 @@ def record_committed_search(agent, function_name, result, call_id, *, function_a
                             if name in live and _schema_size(live[name]) is not None}
                 receipt = (hashlib.sha256(result.encode("utf-8")).hexdigest(), bindings,
                            _canonical(function_args))
-            except Exception:
+            except Exception:  # health: allow BLE001 -- registry and untrusted receipt boundary; retain no authorization on any failure
                 return
             agent._m365_responses_search_receipts = (scope, {**records, call_id: receipt})
 
@@ -254,7 +254,7 @@ def expose_for_request(agent, tools, messages=None):
         return wire
     try:
         live = _live_definitions(agent)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- registry implementation can fail; retain original advertised tools only
         return wire
     # Independent loading policy exists before any search receipt, while the
     # original bounded disclosure rule still exposes only requested or matched names.
@@ -313,7 +313,7 @@ def admit_direct_call(agent, name, args, call_id):
         return None, "Discovered MCP call has no pairing ID. No tool was invoked."
     try:
         admission = DirectAdmission(scope, generation, name, call_id, _canonical(wire[name]))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- invalid or uncopyable schema provenance must deny dispatch without quoting untrusted data
         return None, "Discovered MCP tool could not be admitted. No tool was invoked."
     error = validate_admitted_call(agent, admission, name, args, call_id)
     return (None, error) if error else (admission, None)
@@ -339,7 +339,7 @@ def validate_admitted_call(agent, admission, name, args, call_id):
         schema = advertised["function"]["parameters"]
         if _schema_size(advertised) is None or not isinstance(args, dict) or not validator_for(schema)(schema).is_valid(args):
             return "Discovered MCP tool arguments do not match the exposed schema. No tool was invoked."
-    except Exception:
+    except Exception:  # health: allow BLE001 -- registry and schema-validator boundary; every failure denies tool execution
         return "Discovered MCP tool could not be revalidated. No tool was invoked."
     return None
 
@@ -533,7 +533,7 @@ def _provider_call_records(snapshot, response):
                 return None
             records.append((cid, name, _canonical(raw)))
         return tuple(records)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- SDK response properties may raise; malformed provider receipts must not authorize replay
         return None
 
 
@@ -550,3 +550,42 @@ def verify_provider_response(snapshot, response):
     if snapshot.provider_calls is None or _provider_call_records(snapshot, response) != snapshot.provider_calls:
         return snapshot.deny()
     return snapshot
+
+def prepare_request_surface(agent, tools_for_api, messages, resolve_overrides):
+    """Apply direct discovery and consume local-only marker before a non-Responses send."""
+    if tools_for_api is None:
+        tools_for_api = agent.tools
+    tools_for_api = expose_for_request(agent, tools_for_api, messages=messages)
+    # The one place request_overrides are consumed: static /fast values are already pinned
+    # in agent.request_overrides; auto/cold windows layer the fast override per request.
+    request_overrides = resolve_overrides(agent)
+    if agent.api_mode != "codex_responses":
+        from agent.m365_responses_namespace import MARKER, M365NamespaceError
+        extra_body = request_overrides.get("extra_body")
+        if isinstance(extra_body, dict) and MARKER in extra_body:
+            marker = extra_body[MARKER]
+            if marker is not False:
+                raise M365NamespaceError("M365 Responses namespace requires the Responses transport")
+            # Even a disabled local marker is never part of a provider request.
+            request_overrides = dict(request_overrides)
+            remaining = {key: value for key, value in extra_body.items() if key != MARKER}
+            if remaining:
+                request_overrides["extra_body"] = remaining
+            else:
+                request_overrides.pop("extra_body", None)
+    return tools_for_api, request_overrides
+
+
+def adapt_execution_guidance(text: str) -> str:
+    # Adapt only our own static persistence block, not user or tool text.
+    # The rest of the execution, safety, and readback guidance is retained.
+    start = text.index("<tool_persistence>")
+    end = text.index("</tool_persistence>", start) + len("</tool_persistence>")
+    return text[:start] + (
+        "<tool_persistence>\n"
+        "- Request a client tool when its result materially improves the answer.\n"
+        "- Wait for the matching returned data, then decide whether another request is needed.\n"
+        "- If a result is missing or ambiguous, report the uncertainty; do not replay an uncertain action.\n"
+        "- Complete the stated task using returned data; verify actual external changes when required.\n"
+        "</tool_persistence>"
+    ) + text[end:]

@@ -900,6 +900,38 @@ class ResponsesApiTransport(ProviderTransport):
 
         return _responses_tools(tools)
 
+    def _initialize_m365_namespace(self, request_overrides, wire_model, source_model, payload_messages, params):
+        from agent.m365_responses_namespace import M365NamespaceError, NamespaceRequest, consume_marker
+        from agent.m365_direct_discovery import is_m365_client_relay_endpoint
+
+        self._m365_namespace = None
+        request_overrides, namespace_mode = consume_marker(request_overrides, wire_model, params.get("base_url"))
+        if namespace_mode:
+            if not is_m365_client_relay_endpoint(source_model, params.get("base_url")):
+                raise M365NamespaceError("M365 Responses namespace requires a loopback M365 route")
+            try:
+                self._m365_namespace = NamespaceRequest(payload_messages, params.get("m365_committed_searches"),
+                                                        params.get("m365_deferred_names"))
+            except M365NamespaceError:
+                raise
+            except Exception as exc:
+                raise M365NamespaceError("M365 namespace history failed local validation") from exc
+
+        return request_overrides, namespace_mode
+
+    def _convert_selected_response_tools(self, tools, params, is_xai_responses, is_codex_backend, namespace_mode):
+        if namespace_mode:
+            response_tools, self._last_wire_aliases = self.convert_tools(tools), {}
+        else:
+            response_tools, self._last_wire_aliases = _alias_wire_tools(
+                self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
+            )
+        return response_tools
+
+    def _pin_m365_request(self, kwargs, namespace_mode):
+        if namespace_mode:
+            self._m365_namespace.pin(kwargs)
+
     def build_kwargs(
         self, model: str, messages: list[dict[str, Any]], tools: Optional[list[dict[str, Any]]] = None, **params,
     ) -> dict[str, Any]:
@@ -958,30 +990,11 @@ class ResponsesApiTransport(ProviderTransport):
         request_overrides = params.get("request_overrides") or {}
         # An override may rewrite the wire model; provenance must be stamped with what actually goes out.
         wire_model = _strip_ctx_variant(request_overrides.get("model", model))
-        from agent.m365_responses_namespace import M365NamespaceError, NamespaceRequest, consume_marker
-        from agent.m365_direct_discovery import is_m365_client_relay_endpoint
-
-        self._m365_namespace = None
-        request_overrides, namespace_mode = consume_marker(request_overrides, wire_model, params.get("base_url"))
-        if namespace_mode:
-            if not is_m365_client_relay_endpoint(_strip_ctx_variant(model), params.get("base_url")):
-                raise M365NamespaceError("M365 Responses namespace requires a loopback M365 route")
-            try:
-                self._m365_namespace = NamespaceRequest(payload_messages, params.get("m365_committed_searches"),
-                                                        params.get("m365_deferred_names"))
-            except M365NamespaceError:
-                raise
-            except Exception as exc:
-                raise M365NamespaceError("M365 namespace history failed local validation") from exc
+        request_overrides, namespace_mode = self._initialize_m365_namespace(request_overrides, wire_model, _strip_ctx_variant(model), payload_messages, params)
 
         persistent_mode = _persistent_wire_mode(wire_model, params)
         reasoning_effort, reasoning_enabled = _resolve_reasoning(wire_model, params)
-        if namespace_mode:
-            response_tools, self._last_wire_aliases = self.convert_tools(tools), {}
-        else:
-            response_tools, self._last_wire_aliases = _alias_wire_tools(
-                self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
-            )
+        response_tools = self._convert_selected_response_tools(tools, params, is_xai_responses, is_codex_backend, namespace_mode)
         response_tools = _attach_persistent_clock_tool(response_tools, self._last_wire_aliases, persistent_mode)
 
         # GPT-6.3 Astra's client video_read tool exists only on the OpenAI API (the Codex backend 400s it).
@@ -1126,8 +1139,7 @@ class ResponsesApiTransport(ProviderTransport):
             kwargs["extra_body"] = extra_body
 
         _bound_prompt_cache_key_field(kwargs.get("extra_body"))
-        if namespace_mode:
-            self._m365_namespace.pin(kwargs)
+        self._pin_m365_request(kwargs, namespace_mode)
         return kwargs
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:

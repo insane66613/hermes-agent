@@ -1518,27 +1518,8 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     # One-shot continuation override — consumed exactly once, on the FIRST
     # request this call builds (only one api_mode branch runs per invocation).
     reasoning_config = _reasoning_config_for_wire(agent)
-    if tools_for_api is None:
-        tools_for_api = agent.tools
-    from agent.m365_direct_discovery import expose_for_request
-    tools_for_api = expose_for_request(agent, tools_for_api, messages=api_messages)
-    # The one place request_overrides are consumed: static /fast values are already pinned
-    # in agent.request_overrides; auto/cold windows layer the fast override per request.
-    request_overrides = effective_request_overrides(agent)
-    if agent.api_mode != "codex_responses":
-        from agent.m365_responses_namespace import MARKER, M365NamespaceError
-        extra_body = request_overrides.get("extra_body")
-        if isinstance(extra_body, dict) and MARKER in extra_body:
-            marker = extra_body[MARKER]
-            if marker is not False:
-                raise M365NamespaceError("M365 Responses namespace requires the Responses transport")
-            # Even a disabled local marker is never part of a provider request.
-            request_overrides = dict(request_overrides)
-            remaining = {key: value for key, value in extra_body.items() if key != MARKER}
-            if remaining:
-                request_overrides["extra_body"] = remaining
-            else:
-                request_overrides.pop("extra_body", None)
+    from agent.m365_direct_discovery import prepare_request_surface
+    tools_for_api, request_overrides = prepare_request_surface(agent, tools_for_api, api_messages, effective_request_overrides)
     if agent.api_mode == "anthropic_messages":
         return _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides)
     if agent.api_mode == "bedrock_converse":
