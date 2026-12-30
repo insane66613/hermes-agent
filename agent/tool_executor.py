@@ -1182,7 +1182,8 @@ def _commit_tool_result(
         landed = land(tool_message, subdir_hints, notices)
     if landed and not blocked and not is_error and function_name == 'tool_search':
         from agent.m365_direct_discovery import record_committed_search
-        record_committed_search(agent, function_name, function_result, tool_call_id)
+        record_committed_search(agent, function_name, function_result, tool_call_id,
+                                function_args=function_args, committed_content=tool_message.get("content"))
     if not landed:
         return None
 

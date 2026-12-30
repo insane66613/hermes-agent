@@ -1430,7 +1430,9 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
         except Exception as exc:
             logger.warning("%s⚠️ Failed to sanitize tool schemas for xAI: %s", getattr(agent, "log_prefix", ""), exc)
     ephemeral_out = _consume_ephemeral_max_output(agent)
+    from agent.m365_direct_discovery import m365_committed_searches
     kwargs = agent._get_transport().build_kwargs(model=agent.model,
+        m365_committed_searches=m365_committed_searches(agent),
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
         reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
         cache_scope_id=cache_scope_id, base_url=agent.base_url, provider=getattr(agent, "provider", None),
@@ -1523,6 +1525,20 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     # The one place request_overrides are consumed: static /fast values are already pinned
     # in agent.request_overrides; auto/cold windows layer the fast override per request.
     request_overrides = effective_request_overrides(agent)
+    if agent.api_mode != "codex_responses":
+        from agent.m365_responses_namespace import MARKER, M365NamespaceError
+        extra_body = request_overrides.get("extra_body")
+        if isinstance(extra_body, dict) and MARKER in extra_body:
+            marker = extra_body[MARKER]
+            if marker is not False:
+                raise M365NamespaceError("M365 Responses namespace requires the Responses transport")
+            # Even a disabled local marker is never part of a provider request.
+            request_overrides = dict(request_overrides)
+            remaining = {key: value for key, value in extra_body.items() if key != MARKER}
+            if remaining:
+                request_overrides["extra_body"] = remaining
+            else:
+                request_overrides.pop("extra_body", None)
     if agent.api_mode == "anthropic_messages":
         return _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides)
     if agent.api_mode == "bedrock_converse":

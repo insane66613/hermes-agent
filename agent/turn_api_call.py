@@ -137,6 +137,11 @@ def perform_api_call(
             actual_response = agent._interruptible_streaming_api_call(
                 next_api_kwargs, on_first_delta=_stop_spinner
             )
+            if agent.api_mode == "codex_responses":
+                transport = agent._get_transport()
+                validator = getattr(transport, "validate_m365_namespace_response", None)
+                if validator:
+                    validator(actual_response)
             m365_direct_snapshot = record_provider_response(m365_direct_snapshot, actual_response)
             return actual_response
         from agent import relay_llm
@@ -155,6 +160,11 @@ def perform_api_call(
             },
             defer_logical_completion=True,
         )
+        if agent.api_mode == "codex_responses":
+            transport = agent._get_transport()
+            validator = getattr(transport, "validate_m365_namespace_response", None)
+            if validator:
+                validator(actual_response)
         m365_direct_snapshot = record_provider_response(m365_direct_snapshot, actual_response)
         return actual_response
 

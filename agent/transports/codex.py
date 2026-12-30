@@ -958,12 +958,29 @@ class ResponsesApiTransport(ProviderTransport):
         request_overrides = params.get("request_overrides") or {}
         # An override may rewrite the wire model; provenance must be stamped with what actually goes out.
         wire_model = _strip_ctx_variant(request_overrides.get("model", model))
+        from agent.m365_responses_namespace import M365NamespaceError, NamespaceRequest, consume_marker
+        from agent.m365_direct_discovery import is_m365_client_relay_endpoint
+
+        self._m365_namespace = None
+        request_overrides, namespace_mode = consume_marker(request_overrides, wire_model, params.get("base_url"))
+        if namespace_mode:
+            if not is_m365_client_relay_endpoint(_strip_ctx_variant(model), params.get("base_url")):
+                raise M365NamespaceError("M365 Responses namespace requires a loopback M365 route")
+            try:
+                self._m365_namespace = NamespaceRequest(payload_messages, params.get("m365_committed_searches"))
+            except M365NamespaceError:
+                raise
+            except Exception as exc:
+                raise M365NamespaceError("M365 namespace history failed local validation") from exc
 
         persistent_mode = _persistent_wire_mode(wire_model, params)
         reasoning_effort, reasoning_enabled = _resolve_reasoning(wire_model, params)
-        response_tools, self._last_wire_aliases = _alias_wire_tools(
-            self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
-        )
+        if namespace_mode:
+            response_tools, self._last_wire_aliases = self.convert_tools(tools), {}
+        else:
+            response_tools, self._last_wire_aliases = _alias_wire_tools(
+                self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
+            )
         response_tools = _attach_persistent_clock_tool(response_tools, self._last_wire_aliases, persistent_mode)
 
         # GPT-6.3 Astra's client video_read tool exists only on the OpenAI API (the Codex backend 400s it).
@@ -1108,15 +1125,21 @@ class ResponsesApiTransport(ProviderTransport):
             kwargs["extra_body"] = extra_body
 
         _bound_prompt_cache_key_field(kwargs.get("extra_body"))
+        if namespace_mode:
+            self._m365_namespace.pin(kwargs)
         return kwargs
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:
         """Normalize Codex Responses API response to NormalizedResponse."""
         from agent.codex_responses_adapter import _normalize_codex_response
 
+        namespace = getattr(self, "_m365_namespace", None)
+        if namespace is not None:
+            response = self.validate_m365_namespace_response(response)
         msg, finish_reason = _normalize_codex_response(
             response, issuer_kind=kwargs.get("issuer_kind") or self._last_issuer_kind,
             issuer_model=kwargs.get("issuer_model") or self._last_issuer_model,
+            recover_leaked_tool_call=namespace is None,
         )
 
         tool_calls = None
@@ -1153,6 +1176,21 @@ class ResponsesApiTransport(ProviderTransport):
             provider_data=provider_data or None,
         )
 
+    def validate_m365_namespace_response(self, response: Any):
+        from agent.m365_responses_namespace import M365NamespaceError
+
+        namespace = getattr(self, "_m365_namespace", None)
+        if namespace is None:
+            return response
+        if namespace.wire is None:
+            raise M365NamespaceError("M365 namespace response has no preflighted request")
+        try:
+            return namespace.normalize(response)
+        except M365NamespaceError:
+            raise
+        except Exception as exc:
+            raise M365NamespaceError("M365 namespace response failed local validation") from exc
+
     def validate_response(self, response: Any) -> bool:
         """True if response.output is a non-empty list, or a terminal content_filter refusal.
 
@@ -1182,10 +1220,27 @@ class ResponsesApiTransport(ProviderTransport):
         """
         from agent.codex_responses_adapter import _preflight_codex_api_kwargs
 
-        normalized = _preflight_codex_api_kwargs(
-            api_kwargs, allow_stream=allow_stream, drop_replay_item_ids=drop_replay_item_ids,
-            sanitize_harmony_tokens=sanitize_harmony_tokens,
-        )
+        namespace = getattr(self, "_m365_namespace", None)
+        if namespace is not None:
+            if namespace.wire is not None:
+                return namespace.repeated(api_kwargs, allow_stream)
+            if api_kwargs != namespace.original:
+                from agent.m365_responses_namespace import M365NamespaceError
+                raise M365NamespaceError("M365 namespace request changed before preflight")
+        try:
+            normalized = _preflight_codex_api_kwargs(
+                api_kwargs, allow_stream=allow_stream, drop_replay_item_ids=drop_replay_item_ids,
+                sanitize_harmony_tokens=sanitize_harmony_tokens,
+            )
+            if namespace is not None:
+                normalized = namespace.transform(normalized)
+        except Exception as exc:
+            if namespace is None:
+                raise
+            from agent.m365_responses_namespace import M365NamespaceError
+            if isinstance(exc, M365NamespaceError):
+                raise
+            raise M365NamespaceError("M365 namespace preflight failed local validation") from exc
         _bound_prompt_cache_key_field(normalized)
         _bound_prompt_cache_key_field(normalized.get("extra_body"))
         return normalized

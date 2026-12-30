@@ -51,6 +51,21 @@ def uses_m365_client_relay(agent):
     return (getattr(agent, "api_mode", None) == "chat_completions"
             and is_m365_client_relay_endpoint(getattr(agent, "model", ""), getattr(agent, "base_url", "")))
 
+def uses_m365_responses_namespace(agent):
+    overrides = getattr(agent, "request_overrides", None)
+    extra = overrides.get("extra_body") if isinstance(overrides, dict) else None
+    return (getattr(agent, "api_mode", None) == "codex_responses"
+            and isinstance(extra, dict) and extra.get("m365_responses_namespace") is True
+            and is_m365_client_relay_endpoint(getattr(agent, "model", ""), getattr(agent, "base_url", "")))
+
+
+def m365_committed_searches(agent):
+    scope, records = getattr(agent, "_m365_responses_search_receipts", (None, {}))
+    if uses_m365_responses_namespace(agent) and scope == _scope(agent):
+        return copy.deepcopy(records)
+    return {}
+
+
 def m365_relay_version(agent) -> str:
     """Version stamped only in the runtime-owned identity trailer."""
     return M365_RELAY_VERSION if getattr(agent, "valid_tool_names", None) and uses_m365_client_relay(agent) else ""
@@ -62,7 +77,8 @@ def _scope(agent):
     turn = getattr(agent, "_current_turn_id", "")
     if not all(isinstance(v, str) and v for v in (model, base, session, turn)):
         return None
-    if getattr(agent, "api_mode", None) != "chat_completions":
+    mode = getattr(agent, "api_mode", None)
+    if mode != "chat_completions" and not uses_m365_responses_namespace(agent):
         return None
     if not model.removeprefix("WEB:").casefold().startswith("m365-copilot-"):
         return None
@@ -120,7 +136,7 @@ def _schema_size(definition):
         return None
 
 
-def record_committed_search(agent, function_name, result, call_id):
+def record_committed_search(agent, function_name, result, call_id, *, function_args=None, committed_content=None):
     """Called after a real, successful tool result lands in the session."""
     scope = _scope(agent)
     if (scope is None or function_name != "tool_search" or not call_id
@@ -153,6 +169,17 @@ def record_committed_search(agent, function_name, result, call_id):
     if call_id in seen or len(seen) >= 32:
         return
     agent._m365_direct_search = (scope, list(dict.fromkeys(old_names + names))[:_MAX_NAMES], seen | {call_id})
+    if (uses_m365_responses_namespace(agent) and isinstance(function_args, dict)
+            and committed_content == result):
+        import hashlib
+
+        old_scope, records = getattr(agent, "_m365_responses_search_receipts", (None, {}))
+        if old_scope != scope:
+            records = {}
+        if call_id not in records and len(records) < 32:
+            receipt = (hashlib.sha256(result.encode("utf-8")).hexdigest(), tuple(names[:_MAX_NAMES]),
+                       _canonical(function_args))
+            agent._m365_responses_search_receipts = (scope, {**records, call_id: receipt})
 
 
 def _explicit_user_tool_names(messages):
@@ -305,9 +332,11 @@ class SentExposure:
     direct_names: frozenset[str]
     definitions: tuple[tuple[str, str], ...]
     provider_calls: tuple[tuple[str, str, str], ...] | None = None
+    namespace_mode: bool = False
 
     def deny(self):
-        return SentExposure(self.scope, self.generation, self.request_id, self.direct_names, ())
+        return SentExposure(self.scope, self.generation, self.request_id, self.direct_names, (),
+                            namespace_mode=self.namespace_mode)
 
 
 _response_snapshot = ContextVar("m365_direct_response_snapshot", default=None)
@@ -337,7 +366,22 @@ def capture_sent_exposure(agent, api_kwargs, request_id, draft):
     sent = {}
     duplicates = set()
     independently_valid = getattr(agent, "valid_tool_names", ()) or ()
+    namespace_mode = uses_m365_responses_namespace(agent)
     for tool in api_kwargs.get("tools") or ():
+        if namespace_mode and isinstance(tool, dict) and tool.get("type") == "namespace":
+            ns = tool.get("name")
+            for member in tool.get("tools") or ():
+                if not isinstance(ns, str) or not isinstance(member, dict) or not isinstance(member.get("name"), str):
+                    continue
+                name = ns + "__" + member["name"]
+                if not name.startswith("mcp__"):
+                    continue
+                if name not in independently_valid:
+                    direct_names.add(name)
+                if name in sent:
+                    duplicates.add(name)
+                sent[name] = member
+            continue
         fn = (tool.get("function") or {}) if isinstance(tool, dict) else {}
         name = fn.get("name") if isinstance(fn, dict) else None
         if not isinstance(name, str) or not name.startswith("mcp__"):
@@ -350,9 +394,24 @@ def capture_sent_exposure(agent, api_kwargs, request_id, draft):
     matched = []
     if scope == _scope(agent) and request_id and request_id == getattr(agent, "_current_api_request_id", None):
         for name, definition in declared.items():
-            if name in sent and name not in duplicates and _canonical(sent[name]) == definition:
-                matched.append((name, definition))
-    return SentExposure(scope, generation, request_id, frozenset(direct_names), tuple(matched))
+            if name not in sent or name in duplicates:
+                continue
+            if namespace_mode:
+                from agent.m365_responses_namespace import split_name
+
+                _, leaf = split_name(name)
+                fn = json.loads(definition)["function"]
+                expected = {"type": "function", "name": leaf, "description": fn.get("description", ""),
+                            "strict": fn.get("strict") is True, "parameters": fn.get("parameters", {})}
+                member = dict(sent[name])
+                deferred = member.pop("defer_loading", False)
+                if not isinstance(deferred, bool) or _canonical(member) != _canonical(expected):
+                    continue
+            elif _canonical(sent[name]) != definition:
+                continue
+            matched.append((name, definition))
+    return SentExposure(scope, generation, request_id, frozenset(direct_names), tuple(matched),
+                        namespace_mode=namespace_mode)
 
 
 def response_valid_names(agent, snapshot):
@@ -393,6 +452,36 @@ def _get(obj, field, default=None):
 def _provider_call_records(snapshot, response):
     """Capture semantic JSON arguments and exact provider IDs, never mutable SDK objects."""
     try:
+        if snapshot.namespace_mode:
+            # Native Responses supplies namespace+member identities and explicit
+            # provider call_id. Never infer a direct exposure from a bare name.
+            from agent.m365_responses_namespace import arguments, split_name, _call_id
+
+            output = _get(response, "output") or ()
+            if not isinstance(output, (list, tuple)) or len(output) > 64:
+                return None
+            records, seen = [], set()
+            for item in output:
+                kind = _get(item, "type")
+                if kind not in {"function_call", "tool_search_call"}:
+                    continue
+                cid = _call_id(_get(item, "call_id"))
+                if cid in seen or _get(response, "status") != "completed" or _get(item, "status") != "completed":
+                    return None
+                seen.add(cid)
+                if kind != "function_call":
+                    continue
+                ns, member = _get(item, "namespace"), _get(item, "name")
+                if ns is None:
+                    if member in snapshot.direct_names:
+                        return None
+                    continue
+                name = f"{ns}__{member}"
+                if split_name(name) != (ns, member):
+                    return None
+                if name in snapshot.direct_names:
+                    records.append((cid, name, _canonical(arguments(_get(item, "arguments")))))
+            return tuple(records)
         choices = _get(response, "choices")
         message = _get(choices[0], "message") if choices else response
         calls = _get(message, "tool_calls") or ()

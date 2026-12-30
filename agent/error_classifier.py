@@ -1053,6 +1053,10 @@ def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
     # error after HTTP 200. The SDK can omit status/body on that streaming path.
     # Do not resend, rotate credentials, compress, or route around this outcome.
     from agent.m365_direct_discovery import is_m365_client_relay_endpoint
+    from agent.m365_responses_namespace import M365NamespaceError
+
+    if isinstance(c.error, M365NamespaceError):
+        return _v(_R.terminal_m365_integration, retryable=False, should_fallback=False)
     if c.provider_slug == "custom:m365-copilot" or (
         (c.provider_slug == "custom" or c.provider_slug.startswith("custom:"))
         and is_m365_client_relay_endpoint(c.model, c.base_url, allow_chat_endpoint=True)
