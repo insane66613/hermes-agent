@@ -91,6 +91,13 @@ def _scope(agent):
     return (session, turn, model, base)
 
 
+def m365_deferred_names(agent):
+    scope, names = getattr(agent, "_m365_namespace_loading", (None, ()))
+    if uses_m365_responses_namespace(agent) and scope is not None and scope == _scope(agent):
+        return frozenset(names)
+    return frozenset()
+
+
 def _live_definitions(agent):
     from tools import schemas, deferral
     from tools.toolsets import agent_tool_surface
@@ -177,8 +184,19 @@ def record_committed_search(agent, function_name, result, call_id, *, function_a
         if old_scope != scope:
             records = {}
         if call_id not in records and len(records) < 32:
-            receipt = (hashlib.sha256(result.encode("utf-8")).hexdigest(), tuple(names[:_MAX_NAMES]),
-                       _canonical(function_args))
+            from agent.m365_responses_namespace import definition_digest
+
+            # Capture precisely the independently scoped and schema-validated
+            # local definitions at successful commit, not search result text.
+            try:
+                live = _live_definitions(agent)
+                bindings = {name: definition_digest(live[name])
+                            for name in names[:_MAX_NAMES]
+                            if name in live and _schema_size(live[name]) is not None}
+                receipt = (hashlib.sha256(result.encode("utf-8")).hexdigest(), bindings,
+                           _canonical(function_args))
+            except Exception:
+                return
             agent._m365_responses_search_receipts = (scope, {**records, call_id: receipt})
 
 
@@ -209,6 +227,7 @@ def expose_for_request(agent, tools, messages=None):
     scope = _scope(agent)
     generation = object()
     agent._m365_direct_wire = (scope, {}, generation)
+    agent._m365_namespace_loading = (scope, frozenset())
     if scope is None or not tools:
         return tools
     existing = {(t.get("function") or {}).get("name") for t in tools if isinstance(t, dict)}
@@ -230,11 +249,18 @@ def expose_for_request(agent, tools, messages=None):
     # never manufacture a tool_search receipt or implicitly dispatch them.
     requested = _explicit_user_tool_names(messages)
     names = list(dict.fromkeys((names if search_scope == scope else []) + requested))
-    if not names or len(wire) >= _MAX_TOOLS:
+    namespace_mode = uses_m365_responses_namespace(agent)
+    if not namespace_mode and (not names or len(wire) >= _MAX_TOOLS):
         return wire
     try:
         live = _live_definitions(agent)
     except Exception:
+        return wire
+    # Independent loading policy exists before any search receipt, while the
+    # original bounded disclosure rule still exposes only requested or matched names.
+    if namespace_mode:
+        agent._m365_namespace_loading = (scope, frozenset(live) - set(requested) - existing)
+    if not names or len(wire) >= _MAX_TOOLS:
         return wire
     names = [name for name in names if name in live][:_MAX_NAMES]
     exposed = {}
@@ -466,7 +492,8 @@ def _provider_call_records(snapshot, response):
                 if kind not in {"function_call", "tool_search_call"}:
                     continue
                 cid = _call_id(_get(item, "call_id"))
-                if cid in seen or _get(response, "status") != "completed" or _get(item, "status") != "completed":
+                from agent.m365_responses_namespace import completed_item
+                if cid in seen or not completed_item(response, item, kind):
                     return None
                 seen.add(cid)
                 if kind != "function_call":

@@ -98,6 +98,25 @@ def consume_marker(overrides, model, base):
     return overrides, enabled
 
 
+def definition_digest(definition):
+    """Bind full authorized Responses-visible definition with type-aware JSON."""
+    fn = definition.get("function")
+    if fn is not None:
+        definition = {"type": "function", "name": fn["name"],
+                      "description": fn.get("description", ""),
+                      "strict": fn.get("strict") is True, "parameters": fn.get("parameters", {})}
+    return _digest(json.dumps(definition, sort_keys=True, separators=(",", ":"),
+                              ensure_ascii=True, allow_nan=False))
+
+
+def completed_item(response, item, kind):
+    """SDK function item id/status are optional; exact call_id is required."""
+    if _get(response, "status") != "completed":
+        return False
+    status = _get(item, "status")
+    return status in (None, "completed") if kind == "function_call" else status == "completed"
+
+
 def _wire_catalog(tools, deferred=frozenset()):
     definitions, groups, wire = {}, {}, []
     for tool in tools or ():
@@ -139,7 +158,14 @@ def _raw_history(messages):
     for message in messages or ():
         if not isinstance(message, dict):
             raise M365NamespaceError("Invalid namespace history message")
+        native = {"tool_search_call", "tool_search_output"}
+        content = message.get("content")
+        if message.get("type") in native or (isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") in native for part in content)):
+            raise M365NamespaceError("Unproved native search history cannot be replayed")
         for call in message.get("tool_calls") or ():
+            if not isinstance(call, dict) or call.get("type") in native:
+                raise M365NamespaceError("Unproved native search call cannot be replayed")
             cid = _call_id(call.get("id"))
             if call.get("call_id") not in (None, cid) or cid in calls:
                 raise M365NamespaceError("Duplicate or changed namespace call ID")
@@ -161,9 +187,13 @@ def _raw_history(messages):
 class NamespaceRequest:
     """One immutable wire snapshot per transport build, then exact re-preflight."""
 
-    def __init__(self, messages, committed_searches=None):
+    def __init__(self, messages, committed_searches=None, deferred_names=None):
         self.history = _raw_history(messages)
         self.committed_searches = copy.deepcopy(committed_searches or {})
+        self.deferred_names = frozenset(deferred_names or ())
+        if any(not isinstance(name, str) or split_name(name)[0] is None for name in self.deferred_names):
+            raise M365NamespaceError("Invalid independently scoped M365 deferred identity")
+        self.unlocked = frozenset()
         self.original = None
         self.wire = None
         self.definitions = {}
@@ -180,12 +210,16 @@ class NamespaceRequest:
         for item in base["input"]:
             item = copy.deepcopy(item)
             kind = item.get("type")
+            if kind in {"tool_search_call", "tool_search_output"}:
+                raise M365NamespaceError("Unproved native search history cannot be replayed")
             if kind == "function_call":
                 cid = _call_id(item.get("call_id"))
                 name = item.get("name")
                 args = arguments(item.get("arguments"))
                 if cid in calls or self.history.get(cid) != (name, args) or name not in names:
                     raise M365NamespaceError("Namespace replay call does not match exact currently offered function and arguments")
+                if name in self.deferred_names and name not in emitted:
+                    raise M365NamespaceError("Deferred namespace call precedes its committed search receipt")
                 calls[cid] = name
                 if name == _SEARCH:
                     search_args[cid] = args
@@ -208,8 +242,16 @@ class NamespaceRequest:
                                                                      separators=(",", ":"), ensure_ascii=True,
                                                                      allow_nan=False)):
                         raise M365NamespaceError("Native search replay lacks exact committed local receipt")
-                    found = [definitions[name] for name in proof[1]
-                             if name in definitions and split_name(name)[0] is not None]
+                    if not isinstance(proof[1], dict):
+                        raise M365NamespaceError("Native search replay lacks committed schema bindings")
+                    found = []
+                    for name, digest in proof[1].items():
+                        if name not in definitions or name not in self.deferred_names:
+                            continue
+                        definition = definitions[name]
+                        if definition_digest(definition) != digest:
+                            raise M365NamespaceError("Native search receipt schema changed")
+                        found.append(definition)
                     found_names = {tool["name"] for tool in found}
                     wire_found, _ = _wire_catalog(found, found_names)
                     emitted.update(found_names)
@@ -218,8 +260,9 @@ class NamespaceRequest:
             transformed.append(item)
         if set(calls) != results or set(calls) != set(self.history):
             raise M365NamespaceError("Namespace replay lost an exact call or receipt")
-        wire_tools, definitions = _wire_catalog(tools, emitted)
-        if emitted and _SEARCH not in definitions:
+        deferred = self.deferred_names.intersection(definitions)
+        wire_tools, definitions = _wire_catalog(tools, deferred)
+        if deferred and _SEARCH not in definitions:
             raise M365NamespaceError("Deferred namespace tools require authorized native search")
         out = copy.deepcopy(base)
         out["input"] = transformed
@@ -227,6 +270,7 @@ class NamespaceRequest:
             out["tools"] = wire_tools
             out["parallel_tool_calls"] = False
         self.definitions = definitions
+        self.unlocked = frozenset(emitted)
         self.wire = copy.deepcopy(out)
         return out
 
@@ -255,16 +299,17 @@ class NamespaceRequest:
                     raise M365NamespaceError("Unsupported M365 namespace tool call")
                 converted.append(item)
                 continue
-            if _get(response, "status") != "completed" or _get(item, "status") != "completed":
+            if not completed_item(response, item, kind):
                 raise M365NamespaceError("Incomplete namespace tool call")
             cid = _call_id(_get(item, "call_id"))
             if cid in seen or cid in self.history:
                 raise M365NamespaceError("Duplicate namespace response call ID")
             seen.add(cid)
             iid = _get(item, "id")
-            if not isinstance(iid, str) or not _CALL_ID.fullmatch(iid) or iid in seen_items:
-                raise M365NamespaceError("Missing or duplicate namespace response item ID")
-            seen_items.add(iid)
+            if iid is not None or kind == "tool_search_call":
+                if not isinstance(iid, str) or not _CALL_ID.fullmatch(iid) or iid in seen_items:
+                    raise M365NamespaceError("Missing or duplicate namespace response item ID")
+                seen_items.add(iid)
             if kind == "tool_search_call":
                 if _get(item, "execution") != "client" or _SEARCH not in self.definitions:
                     raise M365NamespaceError("Native search must be explicitly offered for client execution")
@@ -279,6 +324,8 @@ class NamespaceRequest:
                     name = member
                     if name == _SEARCH or not isinstance(name, str) or name not in self.definitions or split_name(name)[0]:
                         raise M365NamespaceError("Function not offered at that exact namespace identity")
+            if name in self.deferred_names and name not in self.unlocked:
+                raise M365NamespaceError("Deferred namespace tool has no committed search receipt")
             raw = _get(item, "arguments")
             args = arguments(raw)
             if kind == "tool_search_call" and not isinstance(raw, dict):

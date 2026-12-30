@@ -967,7 +967,8 @@ class ResponsesApiTransport(ProviderTransport):
             if not is_m365_client_relay_endpoint(_strip_ctx_variant(model), params.get("base_url")):
                 raise M365NamespaceError("M365 Responses namespace requires a loopback M365 route")
             try:
-                self._m365_namespace = NamespaceRequest(payload_messages, params.get("m365_committed_searches"))
+                self._m365_namespace = NamespaceRequest(payload_messages, params.get("m365_committed_searches"),
+                                                        params.get("m365_deferred_names"))
             except M365NamespaceError:
                 raise
             except Exception as exc:

@@ -1430,9 +1430,9 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
         except Exception as exc:
             logger.warning("%s⚠️ Failed to sanitize tool schemas for xAI: %s", getattr(agent, "log_prefix", ""), exc)
     ephemeral_out = _consume_ephemeral_max_output(agent)
-    from agent.m365_direct_discovery import m365_committed_searches
+    from agent.m365_direct_discovery import m365_committed_searches, m365_deferred_names
     kwargs = agent._get_transport().build_kwargs(model=agent.model,
-        m365_committed_searches=m365_committed_searches(agent),
+        m365_committed_searches=m365_committed_searches(agent), m365_deferred_names=m365_deferred_names(agent),
         messages=agent._prepare_messages_for_non_vision_model(api_messages), tools=tools_for_api,
         reasoning_config=reasoning_config, session_id=getattr(agent, "session_id", None),
         cache_scope_id=cache_scope_id, base_url=agent.base_url, provider=getattr(agent, "provider", None),
