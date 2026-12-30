@@ -58,6 +58,57 @@ def _verdict(repo: Path, base: str, files: dict[str, str | None], capsys) -> tup
     return code, out
 
 
+def test_historical_measure_batches_git_reads_without_changing_content(tmp_path, monkeypatch):
+    repo, _ = _repo(tmp_path)
+    sources = {f"pkg/item {i}.py": f"VALUE = {i}\n" for i in range(24)}
+    sources["pkg/bom.py"] = "\ufeffVALUE = 1\n"
+    sources["pkg/empty.py"] = ""
+    base = _commit(repo, sources)
+    paths = [*sources, "pkg/missing.py", "outside.txt"]
+    expected = {path: gitio.read_file(repo, base, path) for path in sources}
+
+    real_run = subprocess.run
+    reads = []
+
+    def traced_run(argv, *args, **kwargs):
+        if argv[0] == "git" and argv[1] in ("show", "cat-file"):
+            reads.append(argv[1])
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", traced_run)
+    measurer = Measurer(repo, [], set(), frozenset())
+    monkeypatch.setattr(measurer, "_measure_in", lambda root, contents, applies: contents)
+    assert measurer.measure_base(base, paths) == expected
+    assert len(reads) == 1, reads  # one bounded batch, not one process per historical file
+
+
+def test_historical_batch_preserves_bounds_and_fails_closed(tmp_path, monkeypatch):
+    repo, _ = _repo(tmp_path)
+    base = _commit(repo, {"pkg/first.py": "A = 1\r\n", "pkg/empty.py": ""})
+    paths = ["pkg/first.py", "pkg/empty.py", "pkg/missing.py"]
+    expected = {"pkg/first.py": gitio.read_file(repo, base, paths[0]), "pkg/empty.py": ""}
+
+    monkeypatch.setattr(gitio, "_BLOB_BATCH_SIZE", 2)
+    real_run = subprocess.run
+    batches = []
+
+    def traced_run(argv, *args, **kwargs):
+        if argv[:2] == ["git", "cat-file"]:
+            batches.append(kwargs["input"])
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", traced_run)
+    assert gitio.read_files(repo, base, paths) == expected
+    assert [part.count(b"\0") for part in batches] == [2, 1]
+
+    def truncated_run(argv, *args, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, b"bad", b"")
+
+    monkeypatch.setattr(subprocess, "run", truncated_run)
+    with pytest.raises(RuntimeError, match="truncated header"):
+        gitio.read_files(repo, base, paths)
+
+
 def test_ratchet_blocks_growth_new_and_swapped_violations(tmp_path, capsys):
     repo, base = _repo(tmp_path)
     legacy_plus = _LEGACY + "    if x == 99:\n        return 99\n"

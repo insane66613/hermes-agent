@@ -187,6 +187,61 @@ def read_file(repo: Path, tree: str | None, path: str) -> str | None:
     return proc.stdout.decode("utf-8-sig", errors="replace")
 
 
+_BLOB_BATCH_SIZE = 128
+
+
+def read_files(repo: Path, tree: str | None, paths: list[str]) -> dict[str, str]:
+    """Read the same named files as read_file, with bounded historical Git batches.
+
+    Working-tree text is still read directly. A revision is immutable: Git's NUL-delimited
+    batch protocol avoids spawning one process per path and preserves embedded newlines,
+    spaces, CRLF, and the original UTF-8-SIG decoding. Missing entries remain absent.
+    """
+    if tree is None:
+        return {path: text for path in paths if (text := read_file(repo, tree, path)) is not None}
+
+    contents: dict[str, str] = {}
+    for start in range(0, len(paths), _BLOB_BATCH_SIZE):
+        group = paths[start:start + _BLOB_BATCH_SIZE]
+        queries = [f"{tree}:{path}".encode() for path in group]
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch", "-Z"],
+            cwd=repo,
+            input=b"\0".join(queries) + b"\0",
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode:
+            # Older Git lacks NUL-delimited batch output; retain the original semantics there.
+            if b"unknown switch" in proc.stderr and b"'Z'" in proc.stderr:
+                return {path: text for path in paths if (text := read_file(repo, tree, path)) is not None}
+            raise RuntimeError(f"git cat-file batch failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+        raw, pos = proc.stdout, 0
+        for path, query in zip(group, queries, strict=True):
+            end = raw.find(b"\0", pos)
+            if end < 0:
+                raise RuntimeError("git cat-file batch truncated header")
+            header, pos = raw[pos:end], end + 1
+            if header in (query + b" missing", query + b" ambiguous"):
+                continue
+            try:
+                oid, kind, length = header.split(b" ")
+                size = int(length)
+            except ValueError as exc:
+                raise RuntimeError("git cat-file batch malformed object header") from exc
+            if len(oid) not in (40, 64) or size < 0 or raw[pos + size:pos + size + 1] != b"\0":
+                raise RuntimeError("git cat-file batch truncated object")
+            data, pos = raw[pos:pos + size], pos + size + 1
+            # A gitlink or other non-blob is uncommon here, but keep git show semantics.
+            text = data.decode("utf-8-sig", errors="replace") if kind == b"blob" else read_file(repo, tree, path)
+            if text is not None:
+                contents[path] = text
+        if pos != len(raw):
+            raise RuntimeError("git cat-file batch unexpected trailing output")
+    return contents
+
+
 def tracked_files(repo: Path, tree: str | None) -> list[str]:
     if tree is None:
         return [p for p in git(repo, "ls-files", "-z").split("\0") if p]
