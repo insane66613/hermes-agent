@@ -236,7 +236,10 @@ def read_files(repo: Path, tree: str | None, paths: list[str]) -> dict[str, str]
                     or not re.fullmatch(rb"(?:0|[1-9][0-9]*)", fields[2])):
                 raise RuntimeError("git cat-file batch malformed object header")
             _, kind, length = fields
-            size = int(length)
+            try:
+                size = int(length)
+            except ValueError as exc:
+                raise RuntimeError("git cat-file batch malformed object header") from exc
             if raw[pos + size:pos + size + 1] != b"\0":
                 raise RuntimeError("git cat-file batch truncated object")
             data, pos = raw[pos:pos + size], pos + size + 1

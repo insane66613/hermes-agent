@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -134,6 +135,22 @@ def test_historical_batch_rejects_complete_malformed_headers(tmp_path, monkeypat
     monkeypatch.setattr(subprocess, "run", malformed)
     with pytest.raises(RuntimeError, match="malformed object header"):
         gitio.read_files(tmp_path, "HEAD", ["pkg/a.py"])
+
+
+def test_historical_batch_rejects_oversized_decimal_size(tmp_path, monkeypatch):
+    header = b"a" * 40 + b" blob " + b"9" * 4301
+
+    def malformed(argv, *args, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, header + b"\0", b"")
+
+    monkeypatch.setattr(subprocess, "run", malformed)
+    old_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(4300)
+        with pytest.raises(RuntimeError, match="malformed object header"):
+            gitio.read_files(tmp_path, "HEAD", ["pkg/a.py"])
+    finally:
+        sys.set_int_max_str_digits(old_limit)
 
 
 def test_historical_batch_older_git_fallback_is_locale_stable(tmp_path, monkeypatch):
